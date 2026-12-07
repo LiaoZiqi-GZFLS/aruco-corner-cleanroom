@@ -10,6 +10,10 @@ gate and rejects geometrically impossible quads.
 
 import numpy as np
 
+# A channel whose values span less than this carries no peak at all; used to
+# short-circuit the gated decode before the per-cell mass scan.
+_FLAT_EPS = 1e-6
+
 
 def sigmoid(x):
     """Logit -> probability; applied at decode time, never inside the loss."""
@@ -33,6 +37,11 @@ def _mass(hm, r, c, radius=2):
     r0, r1 = max(r - radius, 0), min(r + radius + 1, hm.shape[0])
     c0, c1 = max(c - radius, 0), min(c + radius + 1, hm.shape[1])
     return float(hm[r0:r1, c0:c1].sum())
+
+
+def _flat(hm):
+    """True when a channel is constant to within ``_FLAT_EPS``: no peak exists."""
+    return float(hm.max()) - float(hm.min()) <= _FLAT_EPS
 
 
 def _area(q):
@@ -87,13 +96,18 @@ def decode_heatmaps(hm_logits, off_logits, *, score_thr=0.2,
     Exactly one peak is accepted per channel: candidates are the local maxima
     above ``score_thr`` whose window mass falls inside ``mass_range``, ranked by
     ``peak * mass``. Any channel without a candidate rejects the whole crop, as
-    does a quad that fails ``quad_ok``.
+    does a quad that fails ``quad_ok``. A channel that is flat to within
+    ``_FLAT_EPS`` has no peak by definition (e.g. an untrained model's sigmoid
+    saturating at 0.5) and is rejected up front, so the cost of a plateau does
+    not grow with the number of cells.
     """
     hm = sigmoid(np.asarray(hm_logits))
     off = sigmoid(np.asarray(off_logits))
     s = hm.shape[-1]
     peaks = []
     for k in range(4):
+        if _flat(hm[k]):
+            return None
         maxima = _local_maxima(hm[k]) & (hm[k] >= score_thr)
         rs, cs = np.nonzero(maxima)
         best = None

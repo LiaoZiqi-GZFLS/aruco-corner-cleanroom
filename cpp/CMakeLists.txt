@@ -1,0 +1,8 @@
+cmake_minimum_required(VERSION 3.20)
+project(cr64_cpp CXX)
+set(CMAKE_CXX_STANDARD 17)
+find_package(OpenCV REQUIRED)
+foreach(t cr64_parity decode_bench)
+  add_executable(${t} ${t}.cpp)
+  target_link_libraries(${t} PRIVATE ${OpenCV_LIBS})
+endforeach()

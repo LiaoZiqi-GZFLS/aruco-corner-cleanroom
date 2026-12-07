@@ -16,6 +16,9 @@ so decoded ids are comparable across backends. ``--corners-tsv`` replaces both
 corner backends with a pre-existing TSV (the GT-quad oracle in
 ``tools/gt_oracle_tsv.py``, or any reference corner stage), keeping the same
 decoder and scoring; ``--decoder-topk`` is the decoder's size-head search width.
+``--decoder-scales`` / ``--decoder-consensus`` forward the decoder's per-quad
+multi-scale sweep and the rule that folds its candidates (default ``1.0`` /
+``best``, i.e. the single-scale decode).
 """
 
 import argparse
@@ -115,6 +118,30 @@ def _cpp_env():
     return env
 
 
+def decoder_scales_arg(text):
+    """Validate ``--decoder-scales`` and return the CSV handed to decode_bench.
+
+    Each entry must be a positive finite factor: 0 or a negative scale collapses
+    or mirrors the quad and would silently decode a different region, and the
+    decoder rejects those anyway, so the failure belongs at argument parsing.
+    """
+    out = []
+    for tok in str(text).split(","):
+        tok = tok.strip()
+        try:
+            v = float(tok)
+        except ValueError:
+            raise argparse.ArgumentTypeError(
+                f"invalid scale {tok!r}: expected a positive number") from None
+        if not (v > 0.0) or v in (float("inf"), float("-inf")) or v != v:
+            raise argparse.ArgumentTypeError(
+                f"invalid scale {tok!r}: expected a positive finite number")
+        out.append(str(v))
+    if not out:
+        raise argparse.ArgumentTypeError("no scales given")
+    return ",".join(out)
+
+
 def _read_decoded(pred_tsv, key_of):
     """decode_bench rows -> ``({image key: [(marker_id, quad)]}, unmatched)``.
 
@@ -204,7 +231,8 @@ def _read_corners(corners_path):
 
 def run_set(set_name, onnx, out_dir, backend="python", tolerance=10.0,
             score_thr=0.2, mass_min=1.0, mass_max=80.0, input_size=64,
-            norm="minmax", decoder_topk=3, corners_tsv=None):
+            norm="minmax", decoder_topk=3, corners_tsv=None,
+            decoder_scales="1.0", decoder_consensus="best"):
     """Evaluate one frozen set; write ``results.json`` and return its metrics.
 
     ``corners_tsv`` short-circuits the corner stage: the given TSV is decoded
@@ -285,7 +313,9 @@ def run_set(set_name, onnx, out_dir, backend="python", tolerance=10.0,
                     "--in", str(corners_path), "--pred", str(pred_tsv),
                     "--time", str(time_tsv), "--onnx",
                     str(ROOT / "assets/decoder/md64_dict.onnx"),
-                    "--hthr", "0.15", "--topk", str(int(decoder_topk))],
+                    "--hthr", "0.15", "--topk", str(int(decoder_topk)),
+                    "--quad-scales", str(decoder_scales),
+                    "--consensus", str(decoder_consensus)],
                    check=True, env=_cpp_env())
     key_of = {str(root / k): k for k in gt}
     decoded, unmatched = _read_decoded(pred_tsv, key_of)
@@ -308,6 +338,8 @@ def run_set(set_name, onnx, out_dir, backend="python", tolerance=10.0,
         "set": set_name, "backend": backend,
         "corner_source": "tsv" if corners_tsv else backend,
         "decoder_topk": int(decoder_topk),
+        "decoder_scales": str(decoder_scales),
+        "decoder_consensus": str(decoder_consensus),
     })
     (out / "results.json").write_text(json.dumps(m, indent=2), encoding="utf-8")
     return m
@@ -330,12 +362,19 @@ def main():
                     help="decoder size-head search width (4 = all sizes)")
     ap.add_argument("--corners-tsv", default=None,
                     help="decode this corners TSV instead of a corner stage")
+    ap.add_argument("--decoder-scales", type=decoder_scales_arg, default="1.0",
+                    help="per-quad scale sweep for the decoder, e.g. "
+                         "0.96,0.98,1.0,1.02,1.04 (default 1.0)")
+    ap.add_argument("--decoder-consensus", default="best",
+                    choices=["best", "vote"],
+                    help="rule folding the multi-scale candidates")
     args = ap.parse_args()
     if not args.corners_tsv and not args.onnx:
         ap.error("--onnx is required unless --corners-tsv is given")
     m = run_set(args.set, args.onnx, args.out, args.backend, args.tol,
                 args.score_thr, args.mass_min, args.mass_max, args.input_size,
-                args.norm, args.decoder_topk, args.corners_tsv)
+                args.norm, args.decoder_topk, args.corners_tsv,
+                args.decoder_scales, args.decoder_consensus)
     print(json.dumps(m, indent=2))
 
 

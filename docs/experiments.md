@@ -529,3 +529,128 @@ cpp/build/Release/cr64_probe.exe --in runs/cpp_e1sess/$S/dets.tsv --out /tmp/c.t
   --onnx weights/cr64_64_w05.onnx --time /tmp/t.tsv
 # thread sweep adds --threads 1|4|8|16
 ```
+
+## E8: decoder multi-scale consensus (2026-12-08)
+
+E1.6 localised the FA gap to the decoder, not the corners: the same-assets reference reaches
+0.904 on quads 0.89 px from GT while E1's 0.32 px quads reach 0.797, and GT-exact quads cap at
+0.867. The mechanism measured in E1 is a cross-size race - `hamming / s^2` is compared across
+sizes with no calibration, so a 1-2 bit 4x4 near-match (0.0625) beats the correct 6x6 (0.083+
+when its 6x6 sampling is 3-4 bits off). Both sides of that race are decided by the *sampling*,
+which is a function of the quad, so a sub-pixel quad change flips the winner. This experiment
+resamples each quad at several scales about its centroid, decodes every candidate, and folds
+them back with a consensus rule; the reference arm is re-scored under the same rule so the
+comparison stays same-rule. No corner retraining, no threshold tuning.
+
+Implementation (`cpp/decode_bench.cpp`, `cr64/evaluate.py`):
+
+- `--quad-scales <csv>` (default `1.0`): each input quad is scaled about its centroid, decoded
+  with the unchanged rectification + size head + codebook match, and every candidate keeps its
+  `(ok, id, size, score)`. Scale `1.0` is special-cased to pass the untouched quad, because
+  re-deriving it as `c + (p - c) * 1.0f` is not float-identical for all inputs.
+- `--consensus best|vote` (default `best`): `best` takes the lowest-score ok candidate (first
+  wins ties), i.e. the existing single-scale rule applied across scales; `vote` takes the id
+  with the most ok votes, ties by that id's lowest score, then by the lower id.
+- The emitted row keeps the *input* quad, with the id/size/score of the chosen candidate.
+- `cr64/evaluate.py --decoder-scales / --decoder-consensus` forward both flags and record them
+  in `results.json`; the defaults forward `1.0` / `best`.
+- Byte parity: `--quad-scales 1.0 --consensus best` reproduces `runs/e1/*/pred.tsv` and
+  `runs/ref_deep/*/pred.tsv` byte for byte on all three sets (checked with `cmp`), and the
+  re-run `runs/e8/*_single` / `runs/e8_ref/*_single` reproduce the archived `hit`,
+  `extra_per_img` and `n_gt` exactly.
+
+Scales `0.96, 0.98, 1.00, 1.02, 1.04`, top-3, both arms, both rules:
+
+| set | E1 single | E1 best | E1 vote | ref single | ref best | ref vote |
+|---|---:|---:|---:|---:|---:|---:|
+| fa | 0.797 / 0.99 | **0.813** / 0.99 | 0.805 / 1.03 | 0.904 / 0.60 | 0.900 / 0.67 | **0.908** / 0.63 |
+| gplus_ho | 1.000 / 1.00 | 1.000 / 1.00 | 1.000 / 1.00 | 1.000 / 0.99 | 1.000 / 1.00 | 1.000 / 1.00 |
+| liu4k | 0.870 / 3.28 | **0.883** / 3.55 | 0.881 / 3.57 | 0.856 / 3.74 | 0.858 / 4.12 | **0.865** / 4.05 |
+
+(hit@10 px / extra-per-image; `n_gt` 502 / 200 / 950 in every cell, so no arm drops an image
+from the denominator.)
+
+Row-level attribution, comparing against the single-scale predictions of the same arm (a
+"fixed" row becomes a hit, a "broken" row stops being one, both counted without the
+one-GT-per-marker claim of the headline `hit`):
+
+| arm | rule | FA fixed / broken | Liu4K fixed / broken |
+|---|---|---:|---:|
+| E1 | best | 10 / 2 (fixes all -> 6x6; breaks 6x6 -> 5x5) | 17 / 4 (fixes all -> 6x6; breaks 6x6 -> 4x4) |
+| E1 | vote | 5 / 1 | 12 / 1 |
+| ref | best | 4 / 6 (breaks 6x6 -> 4x4/5x5) | 11 / 9 |
+| ref | vote | 3 / 1 | 10 / 1 |
+
+The mechanism statement holds in the direction it was predicted: **every** fix across both
+arms and both sets lands on the correct 6x6, and every break is a 6x6 row lost to a 4x4/5x5
+near-match, i.e. the sweep moves exactly the sampling that decides the race. The net is small
+because each rule also loses rows that were already right: `best` has the larger fix count and
+the larger break count, `vote` trades recall for precision (FA E1 +5/-1 against +10/-2). G+HO
+is untouched because its 100 wrong-id rows are the unannotated third marker decoding at 6x6
+with score 0.00, which no quad perturbation moves.
+
+Decision gate: adopt only if E1 FA reaches 0.90 or improves >= 5 pt without costing any set
+more than 1 pt hit, reference scored under the same rule (it is).
+
+- E1 FA best is 0.813: +1.6 pt, not 0.90 and not +5 pt -> **gate fails**.
+- The loss clause passes: E1 best gains on fa (+1.6) and liu4k (+1.4), gplus_ho flat.
+- The reference gate is unchanged by construction but instructive: its `best` arm *loses* FA
+  (0.900, -0.4 pt) and only `vote` improves it (0.908, +0.4 pt; liu4k 0.865, +1.0 pt). E1's
+  best arm (0.813) still trails the reference's best arm (0.908) by 9.5 pt, against a 10.7 pt
+  gap on the single-scale rule, so the rule moved the two arms together rather than closing
+  the gap.
+
+Decision: **negative, not adopted.** The defaults stay single-scale `best`, so E1's numbers
+and every archived run are unchanged; the flags exist for the record and for a future per-size
+calibrated score. What this eliminates: the race is not an artefact of *this* quad being the
+wrong sub-pixel sample - sampling it at 5 neighbouring scales recovers 10 of FA's 102 misses
+for E1 and costs 2, so ~8 of 102 is the whole scale-robustness headroom. The remaining FA loss
+needs the score itself made comparable across sizes, which was not tuned here because these
+are the eval sets.
+
+Cost: the sweep is one decode per scale. On the FA E1 corners, `decode_bench` `decode_p50`
+goes 4.7 -> 24.9 ms (5.3x, 3 reps, steady state after a 7.4 / 39.0 ms first rep) for 5 scales,
+which against E1's FA `total_ms` budget (39.0 ms, python arm) is not viable for a 1.6 pt gain
+even if the gate had passed.
+
+Commands (`runs/` and `weights/` are local, not committed; the reference corners and the AGPL
+model stay local as in E1.6):
+
+```
+# rebuild (cmake is not on PATH on this host; the generated solution is what builds)
+"C:/Program Files/Microsoft Visual Studio/18/Community/MSBuild/Current/Bin/MSBuild.exe" \
+    cpp/build/cr64_cpp.slnx -p:Configuration=Release -m -v:m
+
+PY=../opt_Aruco/.venv/Scripts/python.exe
+SC=0.96,0.98,1.00,1.02,1.04
+for S in fa gplus_ho liu4k; do
+  for ARM in e1 ref; do
+    if [ $ARM = e1 ]; then IN=runs/e1/$S/corners.tsv; OUT=runs/e8;
+    else IN=runs/ref_deep/$S/corners.tsv; OUT=runs/e8_ref; fi
+    $PY -m cr64.evaluate --set $S --corners-tsv $IN --decoder-topk 3 \
+        --decoder-scales 1.0 --decoder-consensus best --out $OUT/${S}_single
+    for M in best vote; do
+      $PY -m cr64.evaluate --set $S --corners-tsv $IN --decoder-topk 3 \
+          --decoder-scales $SC --decoder-consensus $M --out $OUT/${S}_$M
+    done
+  done
+done
+# byte parity of the default arm against the archived E1/reference predictions
+cmp runs/e1/$S/pred.tsv runs/e8/${S}_single/pred.tsv
+cmp runs/ref_deep/$S/pred.tsv runs/e8_ref/${S}_single/pred.tsv
+# decode cost, 3 reps, quiet host
+cpp/build/Release/decode_bench.exe --in runs/e1/fa/corners.tsv --pred /tmp/p.tsv \
+  --onnx assets/decoder/md64_dict.onnx --hthr 0.15 --topk 3 --quad-scales 1.0
+cpp/build/Release/decode_bench.exe --in runs/e1/fa/corners.tsv --pred /tmp/p.tsv \
+  --onnx assets/decoder/md64_dict.onnx --hthr 0.15 --topk 3 --quad-scales $SC
+```
+
+Concerns, stated rather than smoothed: the scale grid (`0.96..1.04`, step 0.02) and the rule
+set (`best`, `vote`) were fixed by the brief before the runs, but the grid is still one
+arbitrary choice - a wider or finer sweep might fix more rows and would certainly break more,
+and this experiment cannot separate "the race is scale-robust" from "0.02 steps are the wrong
+size for it". The per-run `dec_ms` in `results.json` for the multi-scale arms (up to 41.9 ms on
+FA E1) is not comparable across arms because the matrix ran while other jobs shared the host;
+the cost claim above is the quiet-host probe and no gate used those numbers. Finally, `vote`
+can keep a row's id while changing its `size`; a consumer that needs `size` calibrated should
+read the winning candidate, not a vote.

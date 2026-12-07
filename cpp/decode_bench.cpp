@@ -1,5 +1,8 @@
 // C++ hybrid decoder: rectified quad -> md64_dict size head -> adaptive bits
 // -> 17-dictionary 4-rotation codebook match. Input TSV comes from corners JSON.
+// `--quad-scales` decodes each quad at several scales about its centroid and
+// `--consensus best|vote` folds the candidates back into one id; the defaults
+// (1.0 / best) are the single-scale decode.
 #include <opencv2/calib3d.hpp>
 #include <opencv2/objdetect/aruco_detector.hpp>
 #include <opencv2/objdetect/aruco_dictionary.hpp>
@@ -11,6 +14,7 @@
 #include <array>
 #include <chrono>
 #include <cmath>
+#include <cstdlib>
 #include <fstream>
 #include <iostream>
 #include <map>
@@ -182,6 +186,91 @@ static Decode decode(const cv::Mat &gray, const Quad &quadIn,
     return ret;
 }
 
+// `--quad-scales` CSV: positive finite factors applied to each input quad about
+// its centroid before decoding, so a decode that is sensitive to a sub-pixel
+// quad shift is sampled at several nearby quads instead of one. 1.0 is the
+// identity and is special-cased to feed decode() the untouched quad, which is
+// what keeps the default single-scale run bit-for-bit equal to the pre-scale
+// decoder (re-deriving a quad as c + (p - c) * 1.0f is not float-identical).
+static bool parseScales(const std::string &csv, std::vector<float> &out) {
+    out.clear();
+    size_t a = 0;
+    while (true) {
+        size_t b = csv.find(',', a);
+        if (b == std::string::npos) b = csv.size();
+        std::string tok = csv.substr(a, b - a);
+        size_t lo = tok.find_first_not_of(" \t");
+        size_t hi = tok.find_last_not_of(" \t");
+        if (lo == std::string::npos) {
+            std::cerr << "decode_bench: --quad-scales has an empty entry in '"
+                      << csv << "'\n";
+            return false;
+        }
+        tok = tok.substr(lo, hi - lo + 1);
+        char *end = nullptr;
+        float v = std::strtof(tok.c_str(), &end);
+        if (end == tok.c_str() || *end != '\0') {
+            std::cerr << "decode_bench: --quad-scales entry '" << tok
+                      << "' is not a number\n";
+            return false;
+        }
+        if (!std::isfinite(v) || v <= 0.0f) {
+            std::cerr << "decode_bench: --quad-scales entry '" << tok
+                      << "' must be a positive finite factor\n";
+            return false;
+        }
+        out.push_back(v);
+        if (b == csv.size()) break;
+        a = b + 1;
+    }
+    return true;
+}
+
+static Quad scaleQuad(const Quad &q, float s) {
+    cv::Point2f c(0, 0);
+    for (const auto &p : q) c += p;
+    c *= 0.25f;
+    Quad o;
+    for (int k = 0; k < 4; ++k) {
+        o[k].x = c.x + (q[k].x - c.x) * s;
+        o[k].y = c.y + (q[k].y - c.y) * s;
+    }
+    return o;
+}
+
+// `best`: the lowest-score ok candidate, first one wins ties - the single-scale
+// rule applied across scales. `vote`: the id with the most ok votes, ties broken
+// by the lowest score of that id, then by the lower id (map iteration order), so
+// the result never depends on the scale order.
+static Decode consensusBest(const std::vector<Decode> &cands) {
+    Decode out;
+    for (const auto &d : cands)
+        if (d.ok && (!out.ok || d.score < out.score)) out = d;
+    return out;
+}
+
+static Decode consensusVote(const std::vector<Decode> &cands) {
+    std::map<int, int> votes;
+    for (const auto &d : cands)
+        if (d.ok) ++votes[d.id];
+    int bestId = -1, bestVotes = 0;
+    float bestScore = 1e9f;
+    for (const auto &kv : votes) {
+        float sc = 1e9f;
+        for (const auto &d : cands)
+            if (d.ok && d.id == kv.first && d.score < sc) sc = d.score;
+        if (kv.second > bestVotes ||
+            (kv.second == bestVotes && sc < bestScore)) {
+            bestId = kv.first; bestVotes = kv.second; bestScore = sc;
+        }
+    }
+    Decode out;
+    if (bestId < 0) return out;
+    for (const auto &d : cands)
+        if (d.ok && d.id == bestId && (!out.ok || d.score < out.score)) out = d;
+    return out;
+}
+
 static std::vector<std::string> splitTab(const std::string &line) {
     std::vector<std::string> out;
     size_t a = 0;
@@ -197,6 +286,8 @@ static std::vector<std::string> splitTab(const std::string &line) {
 int main(int argc, char **argv) {
     std::string inPath, predPath, timePath;
     std::string onnx = "work_dirs/multidict_decoder/md64_dict.onnx";
+    std::string scaleCsv = "1.0";
+    std::string consensus = "best";
     float hthr = 0.15f;
     int limit = 0;
     int topk = 3;
@@ -209,16 +300,26 @@ int main(int argc, char **argv) {
         else if (a == "--hthr") hthr = std::stof(argv[++i]);
         else if (a == "--topk") topk = std::stoi(argv[++i]);
         else if (a == "--limit") limit = std::stoi(argv[++i]);
+        else if (a == "--quad-scales") scaleCsv = argv[++i];
+        else if (a == "--consensus") consensus = argv[++i];
     }
     if (inPath.empty() || predPath.empty()) {
         std::cerr << "usage: decode_bench --in corners.tsv --pred preds.tsv "
                      "[--time timing.tsv] [--onnx model.onnx] [--hthr 0.15] "
-                     "[--topk 3] [--limit N]\n";
+                     "[--topk 3] [--quad-scales 1.0] "
+                     "[--consensus best|vote] [--limit N]\n";
         return 2;
     }
     if (topk < 1 || topk > int(SIZES.size())) {
         std::cerr << "decode_bench: --topk must be 1.." << SIZES.size()
                   << ", got " << topk << "\n";
+        return 2;
+    }
+    std::vector<float> scales;
+    if (!parseScales(scaleCsv, scales)) return 2;
+    if (consensus != "best" && consensus != "vote") {
+        std::cerr << "decode_bench: --consensus must be 'best' or 'vote', got '"
+                  << consensus << "'\n";
         return 2;
     }
 
@@ -229,6 +330,8 @@ int main(int argc, char **argv) {
     for (int s : SIZES) codes[s] = buildCodes(s, dicts);
     for (int s : SIZES) std::cerr << "codes[" << s << "]=" << codes[s].size() << "\n";
     std::cerr << "topk=" << topk << "\n";
+    std::cerr << "quad_scales=" << scaleCsv << " consensus=" << consensus
+              << "\n";
 
     cv::dnn::Net net = cv::dnn::readNetFromONNX(onnx);
     net.setPreferableBackend(cv::dnn::DNN_BACKEND_OPENCV);
@@ -268,7 +371,15 @@ int main(int argc, char **argv) {
         if (img.empty()) continue;
         auto t0 = std::chrono::steady_clock::now();
         for (const auto &q : g.quads) {
-            Decode d = decode(img, q, net, codes, topk, hthr);
+            std::vector<Decode> cands;
+            cands.reserve(scales.size());
+            for (float s : scales) {
+                if (s == 1.0f) cands.push_back(decode(img, q, net, codes, topk, hthr));
+                else cands.push_back(decode(img, scaleQuad(q, s), net, codes,
+                                            topk, hthr));
+            }
+            Decode d = consensus == "vote" ? consensusVote(cands)
+                                           : consensusBest(cands);
             if (!d.ok) continue;
             pred << g.image << '\t' << d.id << '\t' << d.size << '\t'
                  << d.score;

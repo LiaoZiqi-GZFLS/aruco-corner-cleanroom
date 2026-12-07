@@ -56,6 +56,8 @@ def main() -> None:
     ap.add_argument("--train-cache", default="cache/reg64/train")
     ap.add_argument("--valid-cache", default="cache/reg64/valid")
     ap.add_argument("--input-size", type=int, default=64)
+    ap.add_argument("--width", type=float, default=1.0,
+                    help="channel width multiplier passed to Cr64Net")
     ap.add_argument("--norm", default="minmax", choices=["minmax", "255"])
     ap.add_argument("--epochs", type=int, default=30)
     ap.add_argument("--batch-size", type=int, default=64)
@@ -83,7 +85,7 @@ def main() -> None:
                               shuffle=True, drop_last=True,
                               num_workers=args.workers, pin_memory=True)
 
-    model = Cr64Net().to(device)
+    model = Cr64Net(width=args.width).to(device)
     opt = torch.optim.AdamW(model.parameters(), lr=args.lr)
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=args.epochs)
     log_path = out / "log.jsonl"

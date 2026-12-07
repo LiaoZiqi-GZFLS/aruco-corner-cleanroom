@@ -5,11 +5,20 @@ the exported graph needs only Conv/BatchNorm/ReLU/Resize/Concat/1x1 and avoids
 ConvTranspose, which the OpenCV 4.13 ONNX importer handles poorly. Heatmap
 channel *k* and offset channels ``(2k, 2k+1)`` stay corner *c_k*, matching
 ``cr64.data.encode_targets``.
+
+``width`` scales every channel off the ``width=1.0`` base, so a narrower net is
+a drop-in variant rather than a different topology: ``width=1.0`` reproduces the
+original state dict key-for-key, which keeps ``runs/cr64_64/best.pth`` loadable,
+and ``width=0.5`` cuts the arithmetic to roughly a quarter at the same head grid.
 """
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+
+# width=1.0 channel counts, one per conv stage: stem, stage2, stage3, refine
+# (both blocks), up4, fuse, up2, up1. The fuse input is derived (stage2 + up4).
+BASE_CHANNELS = (24, 48, 64, 64, 64, 64, 64, 64)
 
 
 def _cbr(cin, cout, k=3, s=1):
@@ -19,26 +28,37 @@ def _cbr(cin, cout, k=3, s=1):
         nn.BatchNorm2d(cout), nn.ReLU(inplace=True))
 
 
+def _channels(width):
+    """Scale ``BASE_CHANNELS`` by ``width``, floored at 8 channels per stage."""
+    if width <= 0:
+        raise ValueError(f"width must be positive, got {width}")
+    return tuple(max(8, int(round(base * width))) for base in BASE_CHANNELS)
+
+
 class Cr64Net(nn.Module):
     """``[B,3,S,S]`` BGR crop (channel 0 = blue, as in ``cr64.data``) -> logits.
 
     Both heads sit at input resolution: ``hm_logits [B,4,S,S]`` and
-    ``off_logits [B,8,S,S]`` for S = 64 (default) or 96. Total size is ~289k
-    parameters, inside the 150k-400k budget.
+    ``off_logits [B,8,S,S]`` for S = 64 (default) or 96. At ``width=1.0`` the
+    net is ~289k parameters (150k-400k budget); ``width=0.5`` is ~73k.
     """
 
-    def __init__(self):
+    def __init__(self, width=1.0):
         super().__init__()
-        self.stem = _cbr(3, 24, 3, 2)
-        self.stage2 = _cbr(24, 48, 3, 2)
-        self.stage3 = _cbr(48, 64, 3, 2)
-        self.refine = nn.Sequential(_cbr(64, 64), _cbr(64, 64))
-        self.up4 = _cbr(64, 64)
-        self.fuse = _cbr(112, 64)
-        self.up2 = _cbr(64, 64)
-        self.up1 = _cbr(64, 64)
-        self.head_hm = nn.Conv2d(64, 4, 1)
-        self.head_off = nn.Conv2d(64, 8, 1)
+        (c_stem, c_stage2, c_stage3, c_refine, c_up4,
+         c_fuse, c_up2, c_up1) = _channels(width)
+        self.width = float(width)
+        self.stem = _cbr(3, c_stem, 3, 2)
+        self.stage2 = _cbr(c_stem, c_stage2, 3, 2)
+        self.stage3 = _cbr(c_stage2, c_stage3, 3, 2)
+        self.refine = nn.Sequential(_cbr(c_stage3, c_refine),
+                                    _cbr(c_refine, c_refine))
+        self.up4 = _cbr(c_refine, c_up4)
+        self.fuse = _cbr(c_stage2 + c_up4, c_fuse)
+        self.up2 = _cbr(c_fuse, c_up2)
+        self.up1 = _cbr(c_up2, c_up1)
+        self.head_hm = nn.Conv2d(c_up1, 4, 1)
+        self.head_off = nn.Conv2d(c_up1, 8, 1)
 
     def forward(self, x):
         f2 = self.stage2(self.stem(x))

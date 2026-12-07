@@ -41,10 +41,11 @@ def _check_size(input_size: int) -> None:
             f"upsampled back by {STRIDE}, so any other size moves the head grid")
 
 
-def export(ckpt: str, out: str, input_size: int = 64) -> tuple[Path, Cr64Net]:
+def export(ckpt: str, out: str, input_size: int = 64,
+           width: float = 1.0) -> tuple[Path, Cr64Net]:
     """Write ``out``; return its path and the eval-mode net used for parity."""
     _check_size(input_size)
-    model = Cr64Net()
+    model = Cr64Net(width=width)
     model.load_state_dict(torch.load(ckpt, map_location="cpu"))
     model.eval()
     path = Path(out)
@@ -66,9 +67,11 @@ def main() -> None:
     ap.add_argument("--ckpt", required=True)
     ap.add_argument("--out", required=True)
     ap.add_argument("--input-size", type=int, default=64)
+    ap.add_argument("--width", type=float, default=1.0,
+                    help="channel width multiplier, must match the checkpoint")
     args = ap.parse_args()
 
-    path, model = export(args.ckpt, args.out, args.input_size)
+    path, model = export(args.ckpt, args.out, args.input_size, args.width)
 
     import onnxruntime as ort
 

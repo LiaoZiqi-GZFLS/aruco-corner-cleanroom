@@ -54,6 +54,26 @@ def test_export_parity(tmp_path):
         assert spatial == [64, 64], (head.name, spatial)
 
 
+def test_export_parity_width_half(tmp_path):
+    """--width 0.5 exports the narrower graph with the same 64px head grid."""
+    ckpt = tmp_path / "m.pth"
+    torch.save(Cr64Net(width=0.5).state_dict(), ckpt)
+    out = tmp_path / "m.onnx"
+    subprocess.run([sys.executable, "-m", "cr64.export_onnx", "--ckpt", str(ckpt),
+                    "--out", str(out), "--input-size", "64", "--width", "0.5"],
+                   check=True, cwd=ROOT)
+    import onnxruntime as ort
+    sess = ort.InferenceSession(str(out), providers=["CPUExecutionProvider"])
+    x = np.random.default_rng(0).uniform(0, 1, (1, 3, 64, 64)).astype(np.float32)
+    o = sess.run(None, {"input": x})
+    net = Cr64Net(width=0.5).eval()
+    net.load_state_dict(torch.load(ckpt))
+    with torch.no_grad():
+        hm, off = net(torch.from_numpy(x))
+    assert np.abs(o[0] - hm.numpy()).max() < 1e-4
+    assert np.abs(o[1] - off.numpy()).max() < 1e-4
+
+
 @pytest.mark.parametrize("size", [65, 63])
 def test_export_rejects_bad_input_size(tmp_path, size):
     """Non-multiples of 8 must exit nonzero instead of exporting a bad graph.

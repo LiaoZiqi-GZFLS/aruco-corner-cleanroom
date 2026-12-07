@@ -157,8 +157,10 @@ Top-4 exposes every marker to that floor.
 
 The FA oracle cap is thus not a search-width artefact. With perfect corners the decoder
 still misses 67 of 502 FA markers (the 0.867 cap), and the 60 extra rows among them all
-decode at 4x4 (47) or 5x5 (13), so the 0.904 reference is unreachable by corner work and
-by search width alike; a per-size calibrated score (or a size prior) is the remaining
+decode at 4x4 (47) or 5x5 (13), so the 0.904 reference is unreachable by *GT-quad*
+corner work and by search width alike (E1.6 below shows the reference corner model itself
+does reach 0.904 through this decoder, so the cap is specific to replacing the quads with
+GT); a per-size calibrated score (or a size prior) is the remaining
 decoder lead, and it was not tuned here because the same assets would be both tuned and
 reported.
 
@@ -181,3 +183,110 @@ python -m cr64.evaluate --set S --out runs/oracle_topk4/S --corners-tsv runs/ora
 `--topk 3` reproduces `runs/e1/*/pred.tsv` byte for byte, and the oracle tool reproduces
 the 0.867 / 1.000 / 0.925 oracle of E1 exactly, so both arms are measured through the same
 plumbing that produced E1.
+
+## E1.6: same-assets DeepArUco reference under md64 (2026-12-07)
+
+The .904 / 1.000 / .835 quoted in E1 was measured before the assets and the md64 decoder
+were frozen, so it was never a score of the stack E1 is evaluated on. This reruns the
+reference corner model - AGPL DeepArUco, TF FP32 `reg_hmap_8.h5`, 0.2 box expansion, 64 px
+crops - on the same frozen dets and closes it through the same `cpp/decode_bench.exe` +
+`assets/decoder/md64_dict.onnx` at top-3, same 10 px ID@10 protocol. The corner stage is
+the only arm that differs; nothing was tuned, this is a reference measurement.
+
+| set | ref hit | ref extra/img | E1 hit | E1 extra/img | spec hit | GT-oracle hit |
+|---|---:|---:|---:|---:|---:|---:|
+| fa | 0.904 | 0.60 | 0.797 | 0.99 | 0.904 | 0.867 |
+| gplus_ho | 1.000 | 0.99 | 1.000 | 1.00 | 1.000 | 1.000 |
+| liu4k | 0.856 | 3.74 | 0.869 | 3.28 | 0.835 | 0.925 |
+
+Deltas E1 minus reference: FA -0.107 hit / +0.39 extra, G+HO 0.000 / +0.01, Liu4K +0.014
+hit / -0.46 extra. The .904 FA and 1.000 G+HO of the old reference are exactly reproducible
+on the frozen assets; the old Liu4K .835 is not - the same corner model scores 0.856 there,
+so .835 was a different route or decoder and is superseded. The reference and E1 differ in
+latency as well (python corner stage, TF FP32 vs ORT CPU): corner_ms 9.8 / 7.5 / 17.3 vs
+21.4 / 12.8 / 50.3, total_ms 26.4 / 24.8 / 214.3 vs 39.0 / 30.7 / 249.4. One or two of the
+reference's per-image dumps carry ~4 s of TF retracing on a new batch shape; the medians are
+unaffected.
+
+Widening the size search to four hurts the reference exactly as it hurt E1 (E1.5):
+fa 0.904 -> 0.878 with extra 0.60 -> 0.82, G+HO flat 1.000 with extra 0.99 -> 1.00, liu4k
+0.856 -> 0.832 with extra 3.74 -> 4.62. Top-4's loss is therefore a property of the decoder,
+not of the clean-room corner model.
+
+Row-level attribution (same `quad_dist` labelling as E1; "rows" are decoded rows, quads are
+the corner-stage output, extras are broken out by decoded size):
+
+| set | arm | quads | rows | hit rows | extras 4x4/5x5/6x6/7x7 |
+|---|---|---:|---:|---:|---|
+| fa | ref | 523 | 514 | 454 | 55 / 3 / 1 / 1 |
+| fa | E1 | 517 | 499 | 400 | 73 / 24 / 2 / 0 |
+| fa | oracle | 502 | 495 | 435 | 47 / 13 / 0 / 0 |
+| gplus_ho | ref | 300 | 299 | 200 | 0 / 0 / 99 / 0 |
+| gplus_ho | E1 | 300 | 300 | 200 | 0 / 0 / 100 / 0 |
+| gplus_ho | oracle | 200 | 200 | 200 | 0 / 0 / 0 / 0 |
+| liu4k | ref | 1252 | 1187 | 813 | 311 / 35 / 28 / 0 |
+| liu4k | E1 | 1215 | 1154 | 826 | 299 / 20 / 9 / 0 |
+| liu4k | oracle | 950 | 942 | 879 | 58 / 4 / 1 / 0 |
+
+G+HO is identical between corner models (200/200 hits, and the 99 vs 100 extras are the
+unannotated third marker of E1, all decoding at 6x6), so the two arms only disagree about
+which wrong id they emit for that marker. Liu4K goes the other way from FA: E1's corner stage
+decodes 13 more markers than the reference and emits 46 fewer extras. FA is where the
+reference wins, by 54 markers.
+
+The FA result contradicts the assumption behind E1's framing: with the same decoder the
+reference corners reach 0.904 while the exact GT quads cap at 0.867, so the GT-quad oracle is
+not an upper bound for this decoder. The reference is not more accurate against the GT either
+- on FA its nearest quad sits a median 0.89 px from the matching GT marker, E1's a median
+0.32 px (radial offset -0.12 px vs -0.00 px, quad area ratio 0.994, i.e. no scale bias), and
+on the 57 FA markers the reference hits and E1 misses, E1 has a quad a median 0.26 px (p90
+0.46) from the marker in 55 of 57 cases with only 2 having no quad within 10 px. The 10.7 pt
+FA gap is therefore decode-side: E1 places a quad on the marker and the decoder reads the
+wrong id from it, while the reference's slightly less accurate quad is read correctly.
+
+A global convention offset is ruled out: scaling every FA GT quad about its centroid and
+re-decoding moves the oracle 0.787 (0.94) / 0.807 (0.96) / 0.833 (0.98) / 0.867 (1.00) /
+0.877 (1.02) / 0.869 (1.04), extras 0.90 / 0.78 / 0.69 / 0.60 / 0.55 / 0.56. Even the best
+scale stays 2.7 pt under the reference, so the reference's advantage is per-marker geometry,
+not one dilation factor. The mechanism that is measured is the E1.5 one: extras are dominated
+by 4x4 near-matches in every arm (FA 55/60 ref, 73/99 E1, 47/60 oracle), the cross-size score
+`hamming / s^2` decides by 1-2 bits of 16, and a sub-pixel quad change is enough to flip which
+side of that race a marker lands on. Why the reference's quads land on the winning side more
+often than E1's near-GT quads is not identified here; it is not corner precision, since more
+precision measured against GT moves FA the wrong way (0.904 ref at 0.89 px, 0.867 GT at 0 px,
+0.797 E1 at 0.32 px).
+
+Decision. The same-assets reference is the binding comparison and the old .904 / 1.000 / .835
+is historical. E1 matched the reference on G+HO (1.000) and leads on Liu4K (+1.4 pt hit,
+-0.46 extra); it lags on FA by 10.7 pt hit and 0.39 extra. Per the decision gate this is
+"E1 lags", and the FA gap is the Task 13 input. The oracle headroom to report alongside it is
+negative, and the corner-side probe above localises the gap to the decode race rather than to
+corner placement: chasing GT-corner accuracy will not close FA, so the candidate levers are
+per-size calibration of the decoder score (E1.5's lead, still untuned) or making the quad
+decode-optimal per marker rather than GT-optimal.
+
+Commands (`runs/` is gitignored; the AGPL tool, weights and the dumped corners stay local):
+
+```
+TF=../opt_Aruco/.venv_tf/Scripts/python.exe
+PY=../opt_Aruco/.venv/Scripts/python.exe
+for S in fa gplus_ho liu4k; do
+  $TF ../opt_Aruco/tools/deeparuco_official/dump_corners.py \
+      runs/ref_deep/$S/dets_resolved.json runs/ref_deep/$S/corners.json
+  $PY ../opt_Aruco/tools/corners_to_tsv.py runs/ref_deep/$S/corners.json \
+      runs/ref_deep/$S/corners.tsv
+  $PY -m cr64.evaluate --set $S --corners-tsv runs/ref_deep/$S/corners.tsv \
+      --decoder-topk 3 --out runs/ref_deep/$S
+  $PY -m cr64.evaluate --set $S --corners-tsv runs/ref_deep/$S/corners.tsv \
+      --decoder-topk 4 --out runs/ref_deep_topk4/$S
+done
+```
+
+`dets_resolved.json` is the frozen `dets.json` with only the `image` field rewritten to
+`str(root/key)` (the frozen records mix absolute and repo-relative paths, and the scorer keys
+images through the dataset root); `boxes`, `det_ms` and the image set are byte-identical, and
+`configs/datasets.yaml` supplies the roots.
+
+AGPL: `deeparuco`, `reg_hmap_8.h5` and the dumped corners exist only in the local workspace.
+No AGPL code, weights, corner JSON/TSV or per-run numbers are committed as artifacts; only
+the comparison above is recorded.

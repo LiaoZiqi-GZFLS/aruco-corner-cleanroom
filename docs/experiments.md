@@ -589,16 +589,32 @@ the larger break count, `vote` trades recall for precision (FA E1 +5/-1 against 
 is untouched because its 100 wrong-id rows are the unannotated third marker decoding at 6x6
 with score 0.00, which no quad perturbation moves.
 
+The `extra/img` rises in the table have a second cause, and it is not the broken rows:
+`decode_bench` writes a row only when a quad decodes, so a quad that fails at scale 1.00 but
+decodes at a neighbouring scale adds a row that the single-scale run never produced (FA 499 ->
+507 rows, +8; Liu4K 1154 -> 1194, +40). Extras are rows minus hits, so the movements decompose
+exactly: Liu4K `best` 328 -> 355 extras = +40 new rows - 17 fixed + 4 broken; Liu4K `vote` 328
+-> 357 = +40 - 12 + 1; FA `vote` 99 -> 103 = +8 - 5 + 1. The new rows are mostly unmatched
+4x4/5x5 decodes (Liu4K 16 at 4x4 + 24 at 5x5; FA 2 at 6x6 + 6 at 5x5). Two of FA's 8 do land
+within 10 px of a GT with the same id, but that marker is already claimed by a row of the
+single-scale prediction, so under the one-GT-per-marker rule they are extras too; none of
+Liu4K's 40 is within 10 px of a same-id GT. On FA `best` the +8 new rows exactly cancel the
+net -8 from conversions (10 fixed, 2 broken), which is why its `extra/img` stays at 0.99 while
+`hit` rises - the extra rise and the hit loss are largely separate effects here.
+
 Decision gate: adopt only if E1 FA reaches 0.90 or improves >= 5 pt without costing any set
 more than 1 pt hit, reference scored under the same rule (it is).
 
 - E1 FA best is 0.813: +1.6 pt, not 0.90 and not +5 pt -> **gate fails**.
 - The loss clause passes: E1 best gains on fa (+1.6) and liu4k (+1.4), gplus_ho flat.
 - The reference gate is unchanged by construction but instructive: its `best` arm *loses* FA
-  (0.900, -0.4 pt) and only `vote` improves it (0.908, +0.4 pt; liu4k 0.865, +1.0 pt). E1's
-  best arm (0.813) still trails the reference's best arm (0.908) by 9.5 pt, against a 10.7 pt
-  gap on the single-scale rule, so the rule moved the two arms together rather than closing
-  the gap.
+  (0.900, -0.4 pt) and only `vote` improves it (0.908, +0.4 pt; liu4k 0.865, +1.0 pt). The FA
+  gap has to be read rule against rule, since 0.908 is the reference's `vote` arm, not its
+  `best`: E1 `best` 0.813 trails reference `best` 0.900 by 8.8 pt, E1 `vote` 0.805 trails
+  reference `vote` 0.908 by 10.4 pt, against 10.8 pt for single-scale vs single-scale. The
+  gate's own arm (`best`) narrows the gap by 2.0 pt and `vote` by 0.4 pt, and both arms move
+  in the same direction, so the rule shifts the race rather than closing it, and the gate's
+  0.90 / +5 pt levels are not reached on either rule.
 
 Decision: **negative, not adopted.** The defaults stay single-scale `best`, so E1's numbers
 and every archived run are unchanged; the flags exist for the record and for a future per-size

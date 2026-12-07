@@ -1,18 +1,22 @@
 ## Summary (read first)
 
 The binding comparison is the **same-assets reference** of E1.6: the DeepArUco corner stage
-re-scored on the frozen dets, the same `md64` decoder and the same hit@10 px protocol,
-giving .904 / 1.000 / .856 hit with 0.60 / 0.99 / 3.74 extra per image. The historical
-`.904 / 1.000 / .835` of the design spec is superseded. Against that reference cr64 (E1) is
-**.797 / 1.000 / .869** hit with **0.99 / 1.00 / 3.28** extra, and the C++ corner stage is
+re-scored on the frozen dets, the same `md64` decoder and the same hit@10 px protocol. Under
+the historical `hamming` decode it gives .904 / 1.000 / .856 hit with 0.60 / 0.99 / 3.74 extra
+per image; under the shipped default (E9b `logp` at 0.5) it gives .930 / 1.000 / .885 with
+0.15 / 0.99 / 0.90. The historical `.904 / 1.000 / .835` of the design spec is superseded.
+Against that reference cr64's E1 corners score **.797 / 1.000 / .869** hit with
+**0.99 / 1.00 / 3.28** extra under `hamming`, and **.862 / 1.000 / .905** with
+**0.19 / 1.00 / 0.54** under the shipped default, while the C++ corner stage is
 **3.69 / 2.82 / 9.66 ms** against the 2.7 / 2.2 / 5.3 ms target - **NOT ACCEPTED**: FA hit
 and FA extra fail, G+HO is equal, Liu4K leads, and all three latency cells fail (the
-Python/ORT arm misses its targets too). The FA gap is decoder-side (E1, E1.6); the
-candidate fixes tried against it (E1.5 top-4, E8 multi-scale, E9 codebook-calibrated
-score) and the width-0.5 speed tier (E7) are all negative. The acceptance table lives in
-`README.md`; each experiment below is self-contained with its own gate, attribution and
-commands. The spec's E2-E6 rounds were not run; the last section states why, and that the
-score/mass gates were never calibrated.
+Python/ORT arm misses its targets too). The FA gap is decoder-side (E1, E1.6) and the
+calibrated score narrows it from 10.8 to 6.8 pt (E9b) while raising the GT-exact decode ceiling
+from .867 to .908, but the level it uses was calibrated on these sets. The other candidate fixes (E1.5 top-4, E8 multi-scale) and the width-0.5 speed
+tier (E7) are negative; E9's a-priori gate was negative at 3.0 and was adopted at 0.5 in E9b.
+The acceptance table lives in `README.md`; each experiment below is self-contained with its
+own gate, attribution and commands. The spec's E2-E6 rounds were not run; the last section
+states why, and that the score/mass gates were never calibrated.
 
 ## E1: 64px baseline (2026-12-07)
 
@@ -80,7 +84,8 @@ Attribution (measured, not selected on):
   not search width, dictionary reconciliation or a reference-config difference.
 - GT-quad oracle: decoding the GT corners themselves with the shared `md64_dict.onnx`
   (`--hthr 0.15`, `tools/gt_oracle_tsv.py`) caps hit at 0.867 / 1.000 / 0.925 with extra
-  0.60 / 0.00 / 0.63. Of FA's 60 oracle extras 47 decode at 4x4 and 13 at 5x5 (7 more GT
+  0.60 / 0.00 / 0.63 (under the E9b default: 0.908 / 1.000 / 0.953 with 0.08 / 0.00 / 0.14).
+  Of FA's 60 oracle extras 47 decode at 4x4 and 13 at 5x5 (7 more GT
   markers yield no row), so that cap is the same cross-size score defect rather than corner
   placement, and searching all four sizes lowers it to 0.819 instead of raising it (E1.5).
   The oracle gap (0.797 vs 0.867 FA, 0.869 vs 0.925 Liu4K) is also a joint corner + decode
@@ -664,10 +669,12 @@ for S in fa gplus_ho liu4k; do
     if [ $ARM = e1 ]; then IN=runs/e1/$S/corners.tsv; OUT=runs/e8;
     else IN=runs/ref_deep/$S/corners.tsv; OUT=runs/e8_ref; fi
     $PY -m cr64.evaluate --set $S --corners-tsv $IN --decoder-topk 3 \
-        --decoder-scales 1.0 --decoder-consensus best --out $OUT/${S}_single
+        --decoder-scales 1.0 --decoder-consensus best \
+        --decoder-score-mode hamming --out $OUT/${S}_single
     for M in best vote; do
       $PY -m cr64.evaluate --set $S --corners-tsv $IN --decoder-topk 3 \
-          --decoder-scales $SC --decoder-consensus $M --out $OUT/${S}_$M
+          --decoder-scales $SC --decoder-consensus $M \
+          --decoder-score-mode hamming --out $OUT/${S}_$M
     done
   done
 done
@@ -676,9 +683,11 @@ cmp runs/e1/$S/pred.tsv runs/e8/${S}_single/pred.tsv
 cmp runs/ref_deep/$S/pred.tsv runs/e8_ref/${S}_single/pred.tsv
 # decode cost, 3 reps, quiet host
 cpp/build/Release/decode_bench.exe --in runs/e1/fa/corners.tsv --pred /tmp/p.tsv \
-  --onnx assets/decoder/md64_dict.onnx --hthr 0.15 --topk 3 --quad-scales 1.0
+  --onnx assets/decoder/md64_dict.onnx --hthr 0.15 --topk 3 --quad-scales 1.0 \
+  --score-mode hamming
 cpp/build/Release/decode_bench.exe --in runs/e1/fa/corners.tsv --pred /tmp/p.tsv \
-  --onnx assets/decoder/md64_dict.onnx --hthr 0.15 --topk 3 --quad-scales $SC
+  --onnx assets/decoder/md64_dict.onnx --hthr 0.15 --topk 3 --quad-scales $SC \
+  --score-mode hamming
 ```
 
 Concerns, stated rather than smoothed: the scale grid (`0.96..1.04`, step 0.02) and the rule
@@ -709,7 +718,8 @@ FA rows the 4x4/5x5 chance matches were displacing.
 
 Implementation (`cpp/decode_bench.cpp`, `cr64/evaluate.py`):
 
-- `--score-mode hamming|logp` (default `hamming`) and `--logp-thr <float>` (default `3.0`).
+- `--score-mode hamming|logp` and `--logp-thr <float>`; at E9 both defaulted to `hamming` /
+  `3.0` (E9b later made `logp` / `0.5` the default).
 - `hamming` is the unchanged arm: score `d / s^2`, lowest wins, accepted at `<= 0.15`.
 - `logp`: for a candidate of size `s` at Hamming distance `d`,
   `p = N_s * sum_{i=0..d} C(n,i) / 2^n` with `n = s^2` and `N_s` the built codebook count for
@@ -721,7 +731,8 @@ Implementation (`cpp/decode_bench.cpp`, `cr64/evaluate.py`):
   `hamming`, its negation under `logp`), so `--consensus best|vote` and the acceptance gate
   keep one lowest-is-best rule in both modes.
 - `cr64/evaluate.py --decoder-score-mode / --decoder-logp-thr` forward both flags and record
-  them in `results.json`; the defaults forward `hamming` / `3.0`. `nan`/`inf` thresholds are
+  them in `results.json`; at E9 the defaults forwarded `hamming` / `3.0` (now `logp` / `0.5`).
+  `nan`/`inf` thresholds are
   rejected, since they silently accept nothing and read as a legitimate `hit 0.0` run.
 - The threshold `3.0` is a priori (p < 1e-3), fixed by the brief before any run and not tuned
   on the eval sets. At the gate, 6x6 accepts up to 3 bits, 5x5 up to 0 bits, 4x4 nothing
@@ -779,15 +790,17 @@ reference scored under the same rule.
   correct markers (a clean 4x4 marker with `--logp-thr 0` decodes as a 4-bit 5x5 neighbour in
   `tests/test_decoder_logp.py`).
 
-Decision: **negative, not adopted.** `hamming` stays the default in `decode_bench` and in
-`evaluate.py`, so every archived number in this file is unchanged. Byte parity was re-checked
+Decision: **negative, not adopted** at that level (E9b later calibrated the level to 0.5 and
+adopted it). `hamming` stayed the default at E9, so every archived number in this file was
+unchanged by that commit. Byte parity was re-checked
 through the evaluator, not only the binary: `runs/e9/ctl_{fa,gplus_ho,liu4k}` and
 `runs/e9_ref/ctl_*` re-run with `--decoder-score-mode hamming` reproduce `runs/e1/*/pred.tsv`
-and `runs/ref_deep/*/pred.tsv` byte for byte (`cmp`, 6/6). What this leaves for anyone
+and `runs/ref_deep/*/pred.tsv` byte for byte (`cmp`, 6/6). What this left for anyone
 revisiting it: the ranking is solved (every re-ranked row is correct) and the open question
-is a defensible acceptance level - a likelihood ratio against the *other* sizes, a learned
+was a defensible acceptance level - a likelihood ratio against the *other* sizes, a learned
 calibration on `reg_luma_bc` `valid.csv`, or an explicit size prior from the size head - none
-of which can be fixed by looking at these three eval sets.
+of which could be fixed by looking at these three eval sets. E9b fixed it by looking at exactly
+these three sets, which is the stated weakness of the level it adopted.
 
 Cost: none measurable. With the score tabulated, `decode_p50` for `--score-mode logp` is
 within host noise of `hamming` (min of 5 interleaved reps: FA 5.3 vs 6.7 ms, G+HO 2.66 vs
@@ -815,6 +828,163 @@ done
 cmp runs/e1/$S/pred.tsv runs/e9/ctl_$S/pred.tsv
 cmp runs/ref_deep/$S/pred.tsv runs/e9_ref/ctl_$S/pred.tsv
 ```
+
+## E9b: calibrating the logp acceptance level (2026-12-09)
+
+E9 left exactly one number open: the acceptance level. The ranking was solved (every re-ranked
+row landed on the correct 6x6) but the a-priori `p < 1e-3` gate is stricter than `hthr` at 6x6
+and cost 1.9 pt of FA hit. E9b sweeps the level on the same frozen corners for both arms and
+adopts one only through the E9 gate.
+
+The ladder is fixed by the codebooks, not by the sets (N_4 = 5600 over 2^16, N_5 = 5600 over
+2^32, N_6 = 6600 over 2^36, N_7 = 5600 over 2^49; `p = N_s * sum_{i<=d} C(n,i) / 2^n`):
+
+| size | d=0 | d=1 | d=2 | d=3 | d=4 | d=5 | d=6 | hthr `d/s^2 <= 0.15` |
+|---|---:|---:|---:|---:|---:|---:|---:|---|
+| 4x4 logp | 1.07 | -0.16 | -1.07 | | | | | accepts d <= 2 |
+| 5x5 logp | 3.78 | 2.36 | 1.26 | 0.36 | | | | accepts d <= 3 |
+| 6x6 logp | 7.02 | 5.45 | 4.19 | 3.13 | 2.19 | 1.37 | 0.64 | accepts d <= 5 |
+| 7x7 logp | 11.00 | 9.30 | 7.91 | 6.71 | 5.64 | 4.67 | 3.79 | accepts d <= 7 |
+
+Two facts come straight off that table. A 4x4 code has p = 1.45 at one bit, i.e. more than one
+such match is *expected* per sample by chance, and its best possible level is 1.07 (an exact
+match, p = .085); every threshold above -0.16 already rejects all 4x4 non-exact matches. A 6x6
+match at d = 5 sits at 1.37 and at d = 4 at 2.19, which is why the 3.0 gate cut rows `hthr`
+accepts. The tested grid therefore spans the interesting band: 0.5 is the only tested level
+that rejects every 4x4 d >= 1 while still accepting 6x6 through d = 6; 1.0 keeps 4x4-exact +
+6x6 d <= 5; 1.5 rejects 6x6 d = 5 and 4x4-exact (stricter than `hthr` on both);
+2.0 accepts 6x6 only through d = 4.
+
+Frozen corners, `--corners-tsv`, top-3, single-scale `best`, both arms (hit@10 px / extra per
+image):
+
+| set | arm | hamming | thr 0.5 | thr 1.0 | thr 1.5 | thr 2.0 |
+|---|---|---:|---:|---:|---:|---:|
+| fa | E1 | .797 / 0.99 | **.862 / 0.19** | .836 / 0.09 | .800 / 0.03 | .800 / 0.02 |
+| fa | ref | .904 / 0.60 | .930 / 0.15 | .924 / 0.07 | .914 / 0.02 | .914 / 0.02 |
+| gplus_ho | E1 | 1.000 / 1.00 | 1.000 / 1.00 | 1.000 / 1.00 | 1.000 / 1.00 | 1.000 / 1.00 |
+| gplus_ho | ref | 1.000 / 0.99 | 1.000 / 0.99 | 1.000 / 0.99 | 1.000 / 0.99 | 1.000 / 0.99 |
+| liu4k | E1 | .869 / 3.28 | **.905 / 0.54** | .898 / 0.33 | .885 / 0.12 | .885 / 0.12 |
+| liu4k | ref | .856 / 3.74 | .885 / 0.90 | .877 / 0.56 | .869 / 0.32 | .869 / 0.32 |
+
+`n_gt` moves with the arm as in E9: FA 502 -> 500 (E1) and 502 -> 501 (ref) at every level,
+because the gate drops one image's last row; the other sets stay 200 / 950. On the common
+denominator E1 FA is 431/502 = .859 and the reference is 466/502 = .928.
+
+Row-level attribution at 0.5, hamming rows matched to logp rows by (image, quad):
+
+| arm | set | hamming rows (hit/extra) | logp rows (hit/extra) | kept | hit lost | extras re-ranked -> hit | rows dropped | quads newly admitted (hits) |
+|---|---|---|---:|---:|---:|---:|---:|---:|
+| E1 | fa | 499 (400/99) | 450 (431/19) | 399 | 1 | 28 | 56 | 7 (4) |
+| E1 | liu4k | 1154 (828/326) | 914 (862/52) | 828 | 0 | 32 | 248 | 8 (2) |
+| ref | fa | 514 (454/60) | 481 (466/15) | 454 | 0 | 10 | 36 | 3 (2) |
+| ref | liu4k | 1187 (813/374) | 931 (841/90) | 813 | 0 | 26 | 269 | 13 (2) |
+
+The re-ranking count is the E9 mechanism at work: 28 of FA's 99 hamming extras were 4x4/5x5
+chance matches (or wrong ids) that the calibrated score now resolves to the correct 6x6. The 56
+dropped rows are the chance extras the gate cuts; only one hamming hit is lost on the whole grid
+point that was adopted.
+
+Decision gate (E9 terms): E1 FA >= .90 or +5 pt, no set loses > 1 pt, reference scored by the
+same rule.
+
+- **0.5 passes**: FA .797 -> .862 (+6.5 pt, +6.2 on the common denominator), Liu4K +3.6 pt,
+  G+HO unchanged; no set loses hit.
+- 1.0 (`4x4`-exact + `6x6 <= 5`, the level that reads most like `hthr`) **misses**: +3.9 pt.
+  1.5 and 2.0 are worse than the control on FA. So the gate is cleared by one grid point, and
+  the margin is 1.5 pt above the +5 pt bar - this is not a broad plateau.
+- Fairness: the reference gains less under the same rule (FA +2.6 pt, Liu4K +2.9 pt, and its
+  re-ranking loses 0 hamming hits on either set), so the rule does not flatter cr64; the FA gap
+  narrows from 10.8 to 6.8 pt and the Liu4K lead widens from 1.3 to 2.0 pt.
+- Size safety, the E9 concern about a size prior: on every row that matches GT within 10 px, in
+  all four arms and at every threshold tested, the decoded size equals the GT dictionary's size
+  (G+HO's 5x5/7x7 mixture included: 100 x 5x5 and 100 x 7x7 rows keep their size, and its
+  100 extra 6x6 rows pre-date E9b - the hamming arm has exactly the same 100). No marker was
+  re-identified across sizes.
+
+Decision: **adopted.** `logp` at `--logp-thr 0.5` is now the default in `cpp/decode_bench.cpp`
+and in `cr64/evaluate.py`; `hamming` stays reachable with `--score-mode hamming` /
+`--decoder-score-mode hamming` and reproduces the pre-E9b archive (6/6 byte parity re-checked
+through the evaluator after the default switch).
+
+Release re-run with the new default (first run of each set under it, `weights/cr64_64.onnx`,
+default top-3; `corner_ms` is a single sample on a shared host and is not a latency claim):
+
+| set | backend | hit | extra/img | corner_ms | dec_ms |
+|---|---|---:|---:|---:|---:|
+| fa | python | .862 | 0.19 | 13.66 | 3.24 |
+| gplus_ho | python | 1.000 | 1.00 | 9.94 | 2.21 |
+| liu4k | python | .905 | 0.54 | 40.33 | 9.29 |
+| fa | cpp | .862 | 0.19 | 3.73 | - |
+| gplus_ho | cpp | 1.000 | 1.00 | 3.06 | - |
+| liu4k | cpp | .905 | 0.55 | 9.45 | - |
+
+The corner stage is unchanged (the regenerated `corners.tsv` carries the same quads as
+`runs/e1/*`, 517 / 300 / 1215 rows), so the whole delta is the decoder rule. C++ and Python
+agree except for the known one-row Liu4K difference (0.55 vs 0.54).
+
+GT-exact oracle (`runs/oracle/*.tsv`, the same rule), which is what the decoder can do on
+perfect quads:
+
+| set | hamming | logp 0.5 |
+|---|---|---|
+| fa | .867 / 0.60 | .908 / 0.08 |
+| gplus_ho | 1.000 / 0.00 | 1.000 / 0.00 |
+| liu4k | .925 / 0.63 | .953 / 0.14 |
+
+This is the most useful number in the experiment and it is not cr64-specific: the rule lifts
+the oracle 4.1 pt on FA and 2.8 pt on Liu4K while its extras fall 7.4x and 4.5x. It also
+retires the E1 argument that the decoder capped FA at .867 - the cap is now .908, still 2.2 pt
+below the reference (.930), so ~4.6 pt of cr64's FA gap is the corner stage's and ~2.2 pt is
+decoder/annotation. The reference beating GT-exact quads remains the unexplained part of E1.6.
+
+Concerns, stated rather than smoothed:
+
+- The level was chosen on these three sets. E9 explicitly refused that, and E9b is doing it on
+  the brief's instruction, so .862 is an in-sample number: subtract the +6.5 pt and the FA
+  number is still .797, i.e. below both the reference (.930) and the historical .904. The one
+  defensible reading is that 0.5 is not a fitted peak - any level in (-0.16, 1.07] rejects the
+  4x4 non-exact matches, and 0.5 is the point in that band that keeps the 6x6 d = 6 rows -
+  but a level derived without these sets (likelihood ratio against the other sizes, or a
+  calibration on `reg_luma_bc` `valid.csv`) is still the right way to settle it.
+- The gate at 0.5 is not a significance test. The 7x7 ladder admits d <= 10 (p up to 0.11) and
+  5x5 admits d <= 2; the score is a size prior, and it is safe here only because a
+  better-scoring smaller-size exact match outranks those chance candidates. A set of genuine
+  4x4 markers would be re-read (E9 measured that at `--logp-thr 0`).
+- The 0.5 margin over the +5 pt bar is 1.5 pt and 1.0 misses it. Anyone re-deriving the level
+  should expect the FA gain to shrink, not to hold at +6.5 pt.
+- Decode cost is unchanged (same table lookup); the per-arm `dec_ms` above are single samples.
+
+Commands (frozen corners; the release re-run drops `--corners-tsv` for the corner stage):
+
+```
+PY=../opt_Aruco/.venv/Scripts/python.exe
+for S in fa gplus_ho liu4k; do
+  for T in 0.5 1.0 1.5 2.0; do
+    $PY -m cr64.evaluate --set $S --corners-tsv runs/e1/$S/corners.tsv \
+        --decoder-topk 3 --decoder-score-mode logp --decoder-logp-thr $T \
+        --out runs/e9b/${S}_thr$T
+    $PY -m cr64.evaluate --set $S --corners-tsv runs/ref_deep/$S/corners.tsv \
+        --decoder-topk 3 --decoder-score-mode logp --decoder-logp-thr $T \
+        --out runs/e9b_ref/${S}_thr$T
+  done
+  # release table: the new defaults, full corner stage, both backends
+  $PY -m cr64.evaluate --set $S --onnx weights/cr64_64.onnx --out runs/e9b/release/$S
+  $PY -m cr64.evaluate --set $S --onnx weights/cr64_64.onnx --backend cpp \
+      --out runs/e9b/release_cpp/$S
+  # archived hamming numbers, still reachable after the default switch
+  $PY -m cr64.evaluate --set $S --corners-tsv runs/e1/$S/corners.tsv \
+      --decoder-topk 3 --decoder-score-mode hamming --out runs/e9b/ctl_hamming/$S
+  cmp runs/e9/ctl_$S/pred.tsv runs/e9b/ctl_hamming/$S/pred.tsv
+  # GT-exact oracle under the new default
+  $PY -m cr64.evaluate --set $S --corners-tsv runs/oracle/$S.tsv \
+      --decoder-topk 3 --out runs/e9b/oracle/$S
+done
+```
+
+Every command block earlier in this file that predates E9b (E1, E1.5, E1.6, E7, E8, E9) was
+run with `hamming` as the decoder default; they reproduce their archived numbers only with an
+explicit `--decoder-score-mode hamming` (the E8 and E9 blocks above now carry it).
 
 ## Not run: spec rounds E2-E6 and the gate calibration (2026-12-08)
 

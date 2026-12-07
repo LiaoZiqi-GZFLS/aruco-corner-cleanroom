@@ -2,9 +2,10 @@
 // -> 17-dictionary 4-rotation codebook match. Input TSV comes from corners JSON.
 // `--quad-scales` decodes each quad at several scales about its centroid and
 // `--consensus best|vote` folds the candidates back into one id; the defaults
-// (1.0 / best) are the single-scale decode. `--score-mode logp` re-ranks the
-// candidates by the codebook-calibrated significance of their bit distance
-// instead of the raw `hamming / s^2`, which is not comparable across sizes.
+// (1.0 / best) are the single-scale decode. `--score-mode hamming|logp` picks
+// the candidate ranking: `logp` (the default) scores the codebook-calibrated
+// significance of the bit distance, `hamming` keeps the historical raw
+// `hamming / s^2`, which is not comparable across sizes.
 #include <opencv2/calib3d.hpp>
 #include <opencv2/objdetect/aruco_detector.hpp>
 #include <opencv2/objdetect/aruco_dictionary.hpp>
@@ -139,12 +140,17 @@ static int hamming(const std::vector<unsigned char> &a,
 // reported as score = -log10(p) (higher is better, accepted at >= logpThr).
 // The cumulative binomial terms are precomputed per n in log space (lgamma), so
 // d up to 49 never overflows a double.
+//
+// `logp` is the default since E9b. The calibrated level is 0.5, which rejects
+// every 4x4 candidate except an exact (0-bit) match - the 1-bit 4x4 match that
+// hamming accepts at 0.062 is a p = 1.45 chance event - while still accepting
+// 6x6 matches out to d = 6. hthr accepts 4x4 out to d = 2 and 6x6 out to d = 5.
 enum class ScoreMode { Hamming, LogP };
 
 struct ScoreCtx {
-    ScoreMode mode = ScoreMode::Hamming;
+    ScoreMode mode = ScoreMode::LogP;
     float hthr = 0.15f;    // hamming arm: accept at score <= hthr
-    float logpThr = 3.0f;  // logp arm: accept at score >= logpThr (p < 1e-3)
+    float logpThr = 0.5f;  // logp arm: accept at score >= logpThr (p < 0.32)
 };
 
 // cumLog10[d] = log10( sum_{i=0..d} C(n,i) ), accumulated by log-sum-exp.
@@ -353,7 +359,7 @@ int main(int argc, char **argv) {
     std::string onnx = "assets/decoder/md64_dict.onnx";
     std::string scaleCsv = "1.0";
     std::string consensus = "best";
-    std::string scoreMode = "hamming";
+    std::string scoreMode = "logp";
     ScoreCtx sc;
     int limit = 0;
     int topk = 3;
@@ -375,8 +381,8 @@ int main(int argc, char **argv) {
         std::cerr << "usage: decode_bench --in corners.tsv --pred preds.tsv "
                      "[--time timing.tsv] [--onnx model.onnx] [--hthr 0.15] "
                      "[--topk 3] [--quad-scales 1.0] "
-                     "[--consensus best|vote] [--score-mode hamming|logp] "
-                     "[--logp-thr 3.0] [--limit N]\n";
+                     "[--consensus best|vote] [--score-mode logp|hamming] "
+                     "[--logp-thr 0.5] [--limit N]\n";
         return 2;
     }
     if (topk < 1 || topk > int(SIZES.size())) {

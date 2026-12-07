@@ -22,9 +22,10 @@ decoder and scoring; ``--decoder-topk`` is the decoder's size-head search width.
 ``--decoder-scales`` / ``--decoder-consensus`` forward the decoder's per-quad
 multi-scale sweep and the rule that folds its candidates (default ``1.0`` /
 ``best``, i.e. the single-scale decode). ``--decoder-score-mode
-hamming|logp`` forwards the candidate ranking: ``hamming`` is the default
-``hamming / s^2`` score, ``logp`` ranks by ``-log10`` of the codebook union-bound
-chance probability and accepts at ``--decoder-logp-thr`` (default 3.0).
+hamming|logp`` forwards the candidate ranking: ``logp`` (the default) ranks by
+``-log10`` of the codebook union-bound chance probability and accepts at
+``--decoder-logp-thr`` (default 0.5), ``hamming`` keeps the historical
+``hamming / s^2`` score accepted at 0.15.
 """
 
 import argparse
@@ -257,7 +258,7 @@ def run_set(set_name, onnx, out_dir, backend="python", tolerance=10.0,
             score_thr=0.2, mass_min=1.0, mass_max=80.0, input_size=64,
             norm="minmax", decoder_topk=3, corners_tsv=None,
             decoder_scales="1.0", decoder_consensus="best",
-            decoder_score_mode="hamming", decoder_logp_thr=3.0):
+            decoder_score_mode="logp", decoder_logp_thr=0.5):
     """Evaluate one frozen set; write ``results.json`` and return its metrics.
 
     ``corners_tsv`` short-circuits the corner stage: the given TSV is decoded
@@ -410,13 +411,13 @@ def main():
     ap.add_argument("--decoder-consensus", default="best",
                     choices=["best", "vote"],
                     help="rule folding the multi-scale candidates")
-    ap.add_argument("--decoder-score-mode", default="hamming",
+    ap.add_argument("--decoder-score-mode", default="logp",
                     choices=["hamming", "logp"],
-                    help="candidate ranking: raw hamming/s^2 (default) or the "
-                         "codebook-calibrated -log10(p)")
-    ap.add_argument("--decoder-logp-thr", type=logp_thr_arg, default=3.0,
+                    help="candidate ranking: codebook-calibrated -log10(p) "
+                         "(default) or the historical raw hamming/s^2")
+    ap.add_argument("--decoder-logp-thr", type=logp_thr_arg, default=0.5,
                     help="logp arm acceptance threshold, score >= thr "
-                         "(default 3.0, i.e. p < 1e-3)")
+                         "(default 0.5: no 4x4 at d >= 1, 6x6 out to d = 6)")
     args = ap.parse_args()
     if not args.corners_tsv and not args.onnx:
         ap.error("--onnx is required unless --corners-tsv is given")

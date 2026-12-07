@@ -1,12 +1,13 @@
 """Decoder score mode: codebook-calibrated ``logp`` ranking and its plumbing.
 
-``decode_bench`` gained ``--score-mode hamming|logp`` (default ``hamming``) and
-``--logp-thr``, and ``evaluate.py`` forwards them as ``--decoder-score-mode`` /
+``decode_bench`` gained ``--score-mode hamming|logp`` (default ``hamming`` until
+E9b adopted ``logp`` at ``--logp-thr 0.5``) and ``--logp-thr``, and
+``evaluate.py`` forwards them as ``--decoder-score-mode`` /
 ``--decoder-logp-thr``. The hamming arm must stay byte-identical to the
-pre-change decoder, which is pinned here as a subprocess comparison, and the
-logp arm must actually rank by codebook size: a clean 6x6 marker is far more
-significant than a clean 4x4 one, whose 5600-code / 2^16 space makes a perfect
-match a ~1e-1 chance event.
+pre-change decoder (it is still reachable explicitly), and the logp arm must
+actually rank by codebook size: a clean 6x6 marker is far more significant than
+a clean 4x4 one, whose 5600-code / 2^16 space makes a perfect match a ~1e-1
+chance event.
 """
 
 import inspect
@@ -76,7 +77,7 @@ def test_logp_thr_arg_accepts_numbers_and_rejects_non_finite():
 
 
 def test_cli_passes_decoder_score_mode_and_logp_thr(monkeypatch, tmp_path):
-    """Both flags reach ``run_set``; the defaults stay hamming / 3.0."""
+    """Both flags reach ``run_set``; since E9b the defaults are logp / 0.5."""
     params = list(inspect.signature(evaluate.run_set).parameters)
     seen = {}
 
@@ -92,15 +93,15 @@ def test_cli_passes_decoder_score_mode_and_logp_thr(monkeypatch, tmp_path):
         "evaluate.py", "--set", "fa", "--out", str(tmp_path / "o1"),
         "--corners-tsv", str(tsv)])
     evaluate.main()
-    assert seen["bound"]["decoder_score_mode"] == "hamming"
-    assert seen["bound"]["decoder_logp_thr"] == 3.0
+    assert seen["bound"]["decoder_score_mode"] == "logp"
+    assert seen["bound"]["decoder_logp_thr"] == 0.5
 
     monkeypatch.setattr(sys, "argv", [
         "evaluate.py", "--set", "fa", "--out", str(tmp_path / "o2"),
-        "--corners-tsv", str(tsv), "--decoder-score-mode", "logp",
+        "--corners-tsv", str(tsv), "--decoder-score-mode", "hamming",
         "--decoder-logp-thr", "4.5"])
     evaluate.main()
-    assert seen["bound"]["decoder_score_mode"] == "logp"
+    assert seen["bound"]["decoder_score_mode"] == "hamming"
     assert seen["bound"]["decoder_logp_thr"] == 4.5
 
 
@@ -127,18 +128,37 @@ def test_decode_bench_rejects_bad_score_mode_and_thr(tmp_path):
         assert needle in proc.stderr, (extra, proc.stderr)
 
 
-def test_hamming_default_is_byte_identical(tmp_path):
-    """No flag at all == explicit ``--score-mode hamming``, byte for byte."""
+def test_default_score_mode_is_logp_at_half(tmp_path):
+    """No flag at all == explicit ``--score-mode logp --logp-thr 0.5``."""
     _need_binary()
     tsv = _scene(tmp_path, 6, "s6")
     proc_default, pred_default = _run(tmp_path, tsv, "default", [])
     proc_explicit, pred_explicit = _run(
-        tmp_path, tsv, "explicit", ["--score-mode", "hamming", "--logp-thr",
-                                    "3.0"])
+        tmp_path, tsv, "explicit", ["--score-mode", "logp", "--logp-thr", "0.5"])
     assert proc_default.returncode == 0, proc_default.stderr
     assert proc_explicit.returncode == 0, proc_explicit.stderr
     assert pred_default.read_bytes(), "synthetic marker did not decode"
     assert pred_default.read_bytes() == pred_explicit.read_bytes()
+
+
+def test_hamming_arm_is_still_reachable_and_agrees_on_a_clean_marker(tmp_path):
+    """Switching the default must not change the hamming arm's ids or quads.
+
+    On an easy row both modes pick the same code; only the reported score
+    column differs (0.0 raw vs ~7 decades), which is what keeps the archived
+    hamming numbers reproducible with an explicit ``--score-mode hamming``.
+    """
+    _need_binary()
+    tsv = _scene(tmp_path, 6, "s6")
+    proc_h, pred_h = _run(tmp_path, tsv, "ham", ["--score-mode", "hamming"])
+    proc_l, pred_l = _run(tmp_path, tsv, "logp", [])
+    assert proc_h.returncode == 0, proc_h.stderr
+    assert proc_l.returncode == 0, proc_l.stderr
+    rows_h, rows_l = _rows(pred_h), _rows(pred_l)
+    assert rows_h and rows_l
+    assert [r[1:3] for r in rows_h] == [r[1:3] for r in rows_l]
+    assert [r[4:] for r in rows_h] == [r[4:] for r in rows_l]
+    assert float(rows_h[0][3]) < float(rows_l[0][3])
 
 
 def test_logp_keeps_the_6x6_marker_with_a_high_score(tmp_path):
@@ -158,11 +178,13 @@ def test_logp_rejects_a_4x4_marker_the_hamming_arm_accepts(tmp_path):
     """The cross-size race: a 4x4 code is a 5600-code / 2^16 chance match.
 
     Its best possible significance is ~1.07 decades (a 0-bit 4x4 match), so the
-    3.0 gate drops it while the raw hamming score accepts it at 0.00.
+    3.0 gate drops it while the raw hamming score accepts it at 0.00. The
+    adopted 0.5 default is the level that rejects the 4x4 *non-exact* matches
+    (d >= 1 scores -0.16) while keeping this exact one.
     """
     _need_binary()
     tsv = _scene(tmp_path, 4, "s4")
-    proc_h, pred_h = _run(tmp_path, tsv, "ham4", [])
+    proc_h, pred_h = _run(tmp_path, tsv, "ham4", ["--score-mode", "hamming"])
     assert proc_h.returncode == 0, proc_h.stderr
     rows_h = _rows(pred_h)
     assert rows_h and rows_h[0][1:3] == ["42", "4"], rows_h

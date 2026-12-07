@@ -19,7 +19,10 @@ at 3.0 and was adopted at 0.5 in E9b. The fixed-scale sweep (E10) and both width
 re-checked under the adopted rule (E11 for width 0.5, E12 for width 0.4) are negative as well:
 0.5 loses 0.8 pt of FA hit, and 0.4 loses 2.0 pt of FA *and* runs 1.5x slower than 0.5 on
 `cv::dnn` (its 26-channel convs are the slow point of the width lever), so width 1.0 remains
-the only model and no speed tier exists at any measured width.
+the only model and no speed tier exists at any measured width. Feeding the md64 size head back
+into the score as a prior (E13) is negative too: every weight from 0.5 to 2.0 loses FA and Liu4K
+hit on both arms because the prior can only remove rows the logp ranking already accepted, so
+the ~2.2 pt decoder-side residue is not the head's unused confidence.
 The acceptance table lives in `README.md`; each experiment below is self-contained with its
 own gate, attribution and commands. The spec's E3-E6 rounds were not run; the last section
 states why, and that the score/mass gates were never calibrated.
@@ -1359,6 +1362,123 @@ Concerns, stated rather than smoothed:
   non-monotone between 24 and 32 channels on this engine, and 16 channels (0.25) is the fast
   point in the sweep - but at 0.25 the width costs corner quality that was not measured here,
   so no tier is claimed there either.
+
+## E13: size-head prior on the logp score (2026-12-09)
+
+E9b's logp rule re-ranks by the codebook significance of the bit distance and never looks at
+the md64 size head except to order the top-3 search. The head's raw margin is large (median
+top1-top2 gap 6.4-8.1 nats on these corners), so its confidence carries information the
+decoder discards. This adds `--size-prior w` (default 0): in the logp arm the candidate
+ranking score becomes `logp + w * size_logit[s]` for the candidate's own size, so a confident
+size can outrank a near-tied candidate from another size. The acceptance gate is deliberately
+*not* part of that sum: `--logp-thr` keeps applying to the prior-free logp term, because 0.5
+is a codebook-chance threshold in decades and the size logit is not in those units (see the
+literal-gate arm below). `w = 0` skips the multiply-add entirely, so the default is
+byte-identical to the E9b release.
+
+```
+PY=../opt_Aruco/.venv/Scripts/python.exe
+for S in fa gplus_ho liu4k; do
+  for W in 0 0.5 1.0 2.0; do
+    $PY -m cr64.evaluate --set $S --corners-tsv runs/e1/$S/corners.tsv \
+        --decoder-topk 3 --decoder-size-prior $W --out runs/e13/${S}_w$W
+    $PY -m cr64.evaluate --set $S --corners-tsv runs/ref_deep/$S/corners.tsv \
+        --decoder-topk 3 --decoder-size-prior $W --out runs/e13_ref/${S}_w$W
+  done
+  # soft-top-1 control: the same search restricted to the head's first size
+  $PY -m cr64.evaluate --set $S --corners-tsv runs/e1/$S/corners.tsv \
+      --decoder-topk 1 --out runs/e13/${S}_topk1
+  $PY -m cr64.evaluate --set $S --corners-tsv runs/ref_deep/$S/corners.tsv \
+      --decoder-topk 1 --out runs/e13_ref/${S}_topk1
+done
+```
+
+Hit@10 px / extra per image, frozen corners, top-3, `logp` 0.5. `w0` is the shipped rule and
+reproduces the E9b release rows byte for byte (`pred.tsv` identical on all three sets); `n_gt`
+500 / 200 / 950 (E1) and 501 / 200 / 950 (ref) at every weight:
+
+| set | arm | w0 | w0.5 | w1.0 | w2.0 | topk1 (control) |
+|---|---|---:|---:|---:|---:|---:|
+| fa | E1 | **.862 / 0.19** | .854 / 0.07 | .842 / 0.07 | .830 / 0.06 | .826 / 0.05 |
+| fa | ref | **.930 / 0.15** | .922 / 0.07 | .906 / 0.05 | .880 / 0.05 | .834 / 0.05 |
+| gplus_ho | E1 | 1.000 / 1.00 | 1.000 / 1.00 | 1.000 / 1.00 | 1.000 / 1.00 | 1.000 / 1.00 |
+| gplus_ho | ref | 1.000 / 0.99 | 1.000 / 0.99 | 1.000 / 0.99 | 1.000 / 0.99 | 1.000 / 0.99 |
+| liu4k | E1 | **.905 / 0.54** | .896 / 0.32 | .882 / 0.27 | .875 / 0.23 | .862 / 0.22 |
+| liu4k | ref | **.885 / 0.90** | .876 / 0.60 | .859 / 0.52 | .853 / 0.51 | .822 / 0.45 |
+
+The prior lowers hit monotonically at every weight on both arms and never raises it. Extras
+fall with it, but not because the decoder got better: the prior **adds no rows** - every row
+it emits was already emitted at `w0` - and only removes them. Row accounting (image + quad
+key), E1 / ref:
+
+| arm | set | rows w0 -> w0.5 / w1.0 / w2.0 | id changed (w0.5) | rows lost (w0.5 / w1.0 / w2.0) | rows new |
+|---|---|---|---:|---:|---:|
+| E1 | fa | 450 -> 434 / 428 / 421 | 3 | 16 / 22 / 29 | 0 / 0 / 0 |
+| E1 | liu4k | 914 -> 883 / 865 / 854 | 1 | 31 / 49 / 60 | 0 / 0 / 0 |
+| ref | fa | 481 -> 469 / 459 / 446 | 2 | 12 / 22 / 35 | 0 / 0 / 0 |
+| ref | liu4k | 931 -> 892 / 868 / 861 | 3 | 39 / 63 / 70 | 0 / 0 / 0 |
+
+Mechanism: the prior makes the search a *soft top-1*. Within a quad it re-orders candidates,
+and the gate then rejects the winner if its own logp is short - so a quad whose size head is
+confidently wrong, or confidently right on a weak bit match, loses the row instead of falling
+through to the second size. The `topk1` control is the hard version of the same restriction
+and loses more (.826 / .862 on E1 FA / Liu4K), so the finite prior only buys back the quads
+whose head is genuinely undecided: the top1-top2 gap is below 1 nat on 22 / 81 corners (FA /
+Liu4K, E1) and 44 / 132 (ref) out of 517 / 1,215 and 523 / 1,252, while the median gap is
+8.06 / 7.17 and 7.06 / 6.43. At `w = 0.5` a 6-nat margin already contributes 3 score units
+against candidate-to-candidate logp gaps of ~0.2-2, which is why 0.5, 1.0 and 2.0 differ only
+in how many near-ties still fall through rather than in which size wins. Decoded size mix
+moves the same way: E1 FA 4x4/5x5/6x6/7x7 rows 3/0/442/5 -> 1/1/432/0, E1 Liu4K
+10/6/895/3 -> 6/4/871/2 - the small-size rows the prior is meant to suppress are mostly *not*
+re-identified, they vanish.
+
+**Literal-gate arm.** The brief's wording `score = logp + w * size_logit[s]` also admits a
+reading where the prior enters the acceptance test. That was built as a scratch arm (the gate
+compared the summed score, reverted before commit): FA .847/0.66 and Liu4K .893/2.43 (E1),
+.920/0.48 and .874/2.81 (ref) at `w = 0.5`. It is worse on both axes than the shipped rule and
+than the ranking-only arm: the median top-1 logit is 4.9-6.3, so the prior alone adds ~3 to the
+gate and 0.5 stops rejecting anything, which is why every quad emits a row (FA `n_gt` 502, i.e.
+no image loses its GT) and Liu4K extras go to 2.43. The ranking-only implementation is what is
+committed; the gate stays on the prior-free logp term.
+
+Decision gate (brief): adopt a weight only if E1 FA hit is >= .88 or improves >= .02 over
+`w0`, no set loses > .005 hit, and the reference under the same weight does not gain
+disproportionately. **Negative: no weight adopted, `w = 0` stays the default.**
+
+- E1 FA hit falls at every weight (.862 -> .854 / .842 / .830) and Liu4K falls with it
+  (.905 -> .896 / .882 / .875); the >= .88 / +.02 clause is not met by any arm.
+- The .005 no-loss clause also fails at the smallest tested weight (.008 FA, .009 Liu4K), so
+  the negative is not a boundary argument.
+- The reference loses the same way (.930 -> .922 / .906 / .880, .885 -> .876 / .859 / .853),
+  i.e. the prior does not flatter cr64 and there is no weight where it helps one arm only.
+- G+HO is unchanged at every weight (1.000 / 1.00 and 1.000 / 0.99): its 5x5/7x7 mix is already
+  decided by the logp ranking.
+
+Tests: `tests/test_decoder_size_prior.py` pins arg validation (finite only, negative allowed
+as the mirror control), CLI plumbing and the default 0, rejection of a prior on the hamming
+arm (exit 2 in `decode_bench`, `SystemExit` in `run_set`), `--size-prior 0` byte-identical to
+no flag, the score column rising on a clean 6x6, and the re-ranking direction on a synthetic
+4x4 marker (0-bit 4x4 match 1.07 decades loses to a 4-bit 5x5 near-match 1.26 at `w0`, returns
+to id 42 / size 4 at `w = 0.5`, and a `-0.5` weight drops the row because the gate is
+prior-free). 80 passed.
+
+Concerns, stated rather than smoothed:
+
+- **The head is not calibrated.** Its raw margin is 10-20 nats, so `w` has no probabilistic
+  meaning and the tested grid saturates: 0.5 already behaves like top-1 on most quads. A
+  temperature-scaled size posterior would be the quantity worth adding, and it needs a
+  calibration set that this repository does not have.
+- **In-sample weight choice.** As in E9b, the weights were picked on these three sets; the
+  honest reading is that the *direction* is measured (the prior can only remove rows here,
+  because the logp ranking already selects the significant candidate) rather than that some
+  other weight is the good one.
+- **Gate design is an interpretation.** The brief allows either reading; the ranking-only one
+  is committed because the literal one measurably widens the gate to vacuity (scratch arm
+  above) and would report extras, not hits, as the effect of a "prior".
+- **What the negative rules out.** The remaining ~2.2 pt decoder-side gap on FA is not the
+  size head's unused confidence: it is a corner-side/annotation residue (GT-exact oracle .908
+  vs E1 .862) plus the unexplained fact that the reference beats GT-exact quads (.930). Adding
+  more of the head (larger `w`, or gating on it) makes both metrics worse.
 
 ## Not run: spec rounds E3-E6 and the gate calibration (2026-12-08)
 

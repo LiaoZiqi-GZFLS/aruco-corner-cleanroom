@@ -25,7 +25,10 @@ multi-scale sweep and the rule that folds its candidates (default ``1.0`` /
 hamming|logp`` forwards the candidate ranking: ``logp`` (the default) ranks by
 ``-log10`` of the codebook union-bound chance probability and accepts at
 ``--decoder-logp-thr`` (default 0.5), ``hamming`` keeps the historical
-``hamming / s^2`` score accepted at 0.15.
+``hamming / s^2`` score accepted at 0.15. ``--decoder-size-prior`` (default 0,
+logp only) adds ``w * size_logit[s]`` to the ranking score so the size head can
+break a near-tie between two sizes; the acceptance gate still uses the
+prior-free logp term.
 """
 
 import argparse
@@ -149,6 +152,24 @@ def decoder_scales_arg(text):
     return ",".join(out)
 
 
+def _finite_float_arg(text, what):
+    """Parse a finite float for a decoder knob; nan/inf are never meaningful.
+
+    ``decode_bench`` validates the same values, but a NaN reaching it as a
+    threshold or prior would silently rescore every candidate, and a typo here
+    should fail at argument parsing, not inside the child process.
+    """
+    try:
+        v = float(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(
+            f"invalid {what} {text!r}: expected a number") from None
+    if v != v or v in (float("inf"), float("-inf")):
+        raise argparse.ArgumentTypeError(
+            f"invalid {what} {text!r}: expected a finite number")
+    return v
+
+
 def logp_thr_arg(text):
     """Validate ``--decoder-logp-thr``; nan/inf would make the gate meaningless.
 
@@ -156,15 +177,17 @@ def logp_thr_arg(text):
     silently rejects every candidate and an infinite one accepts none - both
     read as a legitimate ``hit 0.0`` run, so they are rejected here.
     """
-    try:
-        v = float(text)
-    except ValueError:
-        raise argparse.ArgumentTypeError(
-            f"invalid logp threshold {text!r}: expected a number") from None
-    if v != v or v in (float("inf"), float("-inf")):
-        raise argparse.ArgumentTypeError(
-            f"invalid logp threshold {text!r}: expected a finite number")
-    return v
+    return _finite_float_arg(text, "logp threshold")
+
+
+def size_prior_arg(text):
+    """Validate ``--decoder-size-prior``; any finite weight is legal.
+
+    A negative weight is the mirror image of the prior and is allowed on
+    purpose: it is the control that shows the effect is the size head's
+    direction and not just any re-weighting.
+    """
+    return _finite_float_arg(text, "size prior")
 
 
 def _read_decoded(pred_tsv, key_of):
@@ -258,7 +281,8 @@ def run_set(set_name, onnx, out_dir, backend="python", tolerance=10.0,
             score_thr=0.2, mass_min=1.0, mass_max=80.0, input_size=64,
             norm="minmax", decoder_topk=3, corners_tsv=None,
             decoder_scales="1.0", decoder_consensus="best",
-            decoder_score_mode="logp", decoder_logp_thr=0.5):
+            decoder_score_mode="logp", decoder_logp_thr=0.5,
+            decoder_size_prior=0.0):
     """Evaluate one frozen set; write ``results.json`` and return its metrics.
 
     ``corners_tsv`` short-circuits the corner stage: the given TSV is decoded
@@ -271,6 +295,11 @@ def run_set(set_name, onnx, out_dir, backend="python", tolerance=10.0,
             f"cpp/build/Release/cr64_probe.exe normalizes min-max only, so the "
             f"flag would be silently ignored; use --backend python or "
             f"--norm minmax")
+    if decoder_size_prior and decoder_score_mode != "logp":
+        raise SystemExit(
+            f"--decoder-size-prior {decoder_size_prior} is a logp-arm ranking "
+            f"prior; decode_bench rejects it with --decoder-score-mode "
+            f"{decoder_score_mode}, so the hamming arm cannot carry a prior")
     import cv2
     dets, gt = _load(set_name)
     root = dataset_root(set_name)
@@ -356,7 +385,8 @@ def run_set(set_name, onnx, out_dir, backend="python", tolerance=10.0,
                     "--quad-scales", str(decoder_scales),
                     "--consensus", str(decoder_consensus),
                     "--score-mode", str(decoder_score_mode),
-                    "--logp-thr", str(float(decoder_logp_thr))],
+                    "--logp-thr", str(float(decoder_logp_thr)),
+                    "--size-prior", str(float(decoder_size_prior))],
                    check=True, env=_cpp_env())
     key_of = {str(root / k): k for k in gt}
     decoded, unmatched = _read_decoded(pred_tsv, key_of)
@@ -383,6 +413,7 @@ def run_set(set_name, onnx, out_dir, backend="python", tolerance=10.0,
         "decoder_consensus": str(decoder_consensus),
         "decoder_score_mode": str(decoder_score_mode),
         "decoder_logp_thr": float(decoder_logp_thr),
+        "decoder_size_prior": float(decoder_size_prior),
     })
     (out / "results.json").write_text(json.dumps(m, indent=2), encoding="utf-8")
     return m
@@ -418,6 +449,9 @@ def main():
     ap.add_argument("--decoder-logp-thr", type=logp_thr_arg, default=0.5,
                     help="logp arm acceptance threshold, score >= thr "
                          "(default 0.5: no 4x4 at d >= 1, 6x6 out to d = 6)")
+    ap.add_argument("--decoder-size-prior", type=size_prior_arg, default=0.0,
+                    help="logp arm only: add w * size_logit[s] to the ranking "
+                         "score (default 0, i.e. no prior)")
     args = ap.parse_args()
     if not args.corners_tsv and not args.onnx:
         ap.error("--onnx is required unless --corners-tsv is given")
@@ -425,7 +459,8 @@ def main():
                 args.score_thr, args.mass_min, args.mass_max, args.input_size,
                 args.norm, args.decoder_topk, args.corners_tsv,
                 args.decoder_scales, args.decoder_consensus,
-                args.decoder_score_mode, args.decoder_logp_thr)
+                args.decoder_score_mode, args.decoder_logp_thr,
+                args.decoder_size_prior)
     print(json.dumps(m, indent=2))
 
 

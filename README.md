@@ -76,7 +76,9 @@ by one decoded row, 0.55 vs 0.54).
   4.6 pt of that gap is corner-side and ~2.2 pt is decoder/annotation; the reference beating
   GT-exact quads (.930 vs .908) is still unexplained (E1.6). The E9b level was picked on these
   three sets, so .862 is an in-sample calibration, not a held-out one. Liu4K now leads the
-  reference on both hit and extras.
+  reference on both hit and extras. Feeding the md64 size head's confidence back into the score
+  as a prior does not recover the ~2.2 pt decoder residue: every tested weight loses hit on both
+  arms, so that term is closed as well (E13).
 - The speed gap is compute-bound, not overhead-bound: 84-87% of C++ `corner_ms` is the
   single batched `cv::dnn` forward (86% of the pre+forward+decode split), and every
   thread/winograd/batching knob was measured - none closes it (E1.7). A width-0.5 net cuts
@@ -110,9 +112,10 @@ closed on this engine.
 | E10 | single fixed quad scale 0.98 / 1.01 / 1.02 / 1.04, frozen corners | FA max is the 1.00 control (.862); 1.01 buys Liu4K +0.6 pt but costs FA -0.6 pt and extras rise; scale 1.00 kept |
 | E11 | width-0.5 net re-scored under the adopted logp-0.5 rule | accuracy relative to E1 does not survive the rule switch (FA .854 vs .862, Liu4K .909 vs .905); speed 1.6-1.7x but Liu4K 5.75 ms still over 5.3 ms; width 0.5 not adopted |
 | E12 | width-0.4 net (37.2 MMAC), full retrain under logp-0.5 | FA .862 -> .842, Liu4K .905 -> .893, extras up; C++ corner_ms 3.96 / 2.80 / 8.96 against 2.7 / 2.2 / 5.3 - 1.6x *slower* than width 0.5 because its 26-channel convs hit a bad kernel path in `cv::dnn`; rejected (weights not published) |
+| E13 | md64 size-head prior `w * size_logit[s]` added to the logp ranking score, `w` = 0.5 / 1.0 / 2.0 | FA .862 -> .854 / .842 / .830, Liu4K .905 -> .896 / .882 / .875, reference loses the same way (.930 -> .922 / .906 / .880); extras fall only because rows are removed (0 new rows in 12 cells, 12-70 lost), so the head's confidence is not the missing decoder term; default stays `w` = 0 |
 
 Details, row-level attribution and commands are in `docs/experiments.md` (E1, E1.5, E1.6,
-E1.7, E2, E7, E8, E9, E9b, E10, E11, E12).
+E1.7, E2, E7, E8, E9, E9b, E10, E11, E12, E13).
 
 ## Reproduce
 

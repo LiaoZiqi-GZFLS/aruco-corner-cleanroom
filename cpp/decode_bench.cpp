@@ -5,7 +5,10 @@
 // (1.0 / best) are the single-scale decode. `--score-mode hamming|logp` picks
 // the candidate ranking: `logp` (the default) scores the codebook-calibrated
 // significance of the bit distance, `hamming` keeps the historical raw
-// `hamming / s^2`, which is not comparable across sizes.
+// `hamming / s^2`, which is not comparable across sizes. `--size-prior w`
+// (logp only, default 0) adds `w * size_logit[s]` to the ranking score so the
+// size head can break a near-cross-size tie; the acceptance gate stays on the
+// prior-free logp term, whose 0.5 calibration is not in size-logit units.
 #include <opencv2/calib3d.hpp>
 #include <opencv2/objdetect/aruco_detector.hpp>
 #include <opencv2/objdetect/aruco_dictionary.hpp>
@@ -151,6 +154,11 @@ struct ScoreCtx {
     ScoreMode mode = ScoreMode::LogP;
     float hthr = 0.15f;    // hamming arm: accept at score <= hthr
     float logpThr = 0.5f;  // logp arm: accept at score >= logpThr (p < 0.32)
+    // logp arm only: candidate ranking score += sizePrior * size_logit[s]. The
+    // md64 size head is a 4-way logit vector (sizes 4/5/6/7) whose raw margin is
+    // tens of nats, far outside the logp decade scale, so this is a ranking
+    // weight and never part of the calibrated acceptance gate.
+    float sizePrior = 0.0f;
 };
 
 // cumLog10[d] = log10( sum_{i=0..d} C(n,i) ), accumulated by log-sum-exp.
@@ -202,8 +210,9 @@ static std::vector<unsigned char> sampleBits(const cv::Mat &g32, int s) {
 struct Decode {
     bool ok = false;
     int id = -1, dict = -1, size = 0;
-    float score = 1e9f;  // reported score: hamming/s^2 or -log10(p)
+    float score = 1e9f;  // reported score: hamming/s^2 or -log10(p) [+ prior]
     float rank = 1e9f;   // ordering key, always lowest-is-best
+    float core = 1e9f;   // prior-free candidate score of the winner: the gate
 };
 
 // `topk` is how many of the four size-head logits are searched. 4 makes the
@@ -233,6 +242,9 @@ static Decode decode(const cv::Mat &gray, const Quad &quadIn,
         return sizeOut.at<float>(0, a) > sizeOut.at<float>(0, b);
     });
     const bool logp = sc.mode == ScoreMode::LogP;
+    // A zero prior must reproduce the pre-flag arithmetic bit-for-bit, so the
+    // add is skipped entirely rather than folded in as `+ 0.0f`.
+    const float prior = logp ? sc.sizePrior : 0.0f;
     float best = 1e9f;
     for (int k = 0; k < topk && k < int(SIZES.size()); ++k) {
         int s = SIZES[idx[k]];
@@ -240,19 +252,23 @@ static Decode decode(const cv::Mat &gray, const Quad &quadIn,
         auto bits = sampleBits(g32, s);
         for (const auto &c : codes.at(s)) {
             int d = hamming(bits, c.bits);
-            float score = logp ? tab[size_t(d)] : d / float(s * s);
+            float core = logp ? tab[size_t(d)] : d / float(s * s);
+            float score = core;
+            if (prior != 0.0f) score += prior * sizeOut.at<float>(0, idx[k]);
             // logp: higher score is better, so the ordering key is negated.
             float rank = logp ? -score : score;
             if (rank < best) {
                 best = rank;
                 ret.id = c.id; ret.dict = c.dict; ret.size = s;
+                ret.core = core;
                 if (logp) ret.score = score;
             }
         }
     }
     if (!logp) ret.score = best;  // unchanged from the hamming-only decoder
     ret.rank = best;
-    ret.ok = ret.id >= 0 && (logp ? best <= -sc.logpThr : best <= sc.hthr);
+    ret.ok = ret.id >= 0 && (logp ? ret.core >= sc.logpThr
+                                  : ret.core <= sc.hthr);
     return ret;
 }
 
@@ -376,13 +392,14 @@ int main(int argc, char **argv) {
         else if (a == "--consensus") consensus = argv[++i];
         else if (a == "--score-mode") scoreMode = argv[++i];
         else if (a == "--logp-thr") sc.logpThr = std::stof(argv[++i]);
+        else if (a == "--size-prior") sc.sizePrior = std::stof(argv[++i]);
     }
     if (inPath.empty() || predPath.empty()) {
         std::cerr << "usage: decode_bench --in corners.tsv --pred preds.tsv "
                      "[--time timing.tsv] [--onnx model.onnx] [--hthr 0.15] "
                      "[--topk 3] [--quad-scales 1.0] "
                      "[--consensus best|vote] [--score-mode logp|hamming] "
-                     "[--logp-thr 0.5] [--limit N]\n";
+                     "[--logp-thr 0.5] [--size-prior 0] [--limit N]\n";
         return 2;
     }
     if (topk < 1 || topk > int(SIZES.size())) {
@@ -411,6 +428,18 @@ int main(int argc, char **argv) {
                   << sc.logpThr << "\n";
         return 2;
     }
+    if (!std::isfinite(sc.sizePrior)) {
+        std::cerr << "decode_bench: --size-prior must be a finite number, got "
+                  << sc.sizePrior << "\n";
+        return 2;
+    }
+    if (sc.mode == ScoreMode::Hamming && sc.sizePrior != 0.0f) {
+        // Only the logp arm has a calibrated gate to rank against; quietly
+        // dropping the flag would report a hamming run as if the prior applied.
+        std::cerr << "decode_bench: --size-prior is a logp-arm ranking prior; "
+                     "it cannot be combined with --score-mode hamming\n";
+        return 2;
+    }
 
     std::vector<cv::aruco::Dictionary> dicts;
     for (size_t i = 0; i < NAMES.size(); ++i)
@@ -425,7 +454,7 @@ int main(int argc, char **argv) {
     std::cerr << "topk=" << topk << "\n";
     std::cerr << "quad_scales=" << scaleCsv << " consensus=" << consensus
               << " score_mode=" << scoreMode << " logp_thr=" << sc.logpThr
-              << " hthr=" << sc.hthr << "\n";
+              << " hthr=" << sc.hthr << " size_prior=" << sc.sizePrior << "\n";
 
     cv::dnn::Net net = cv::dnn::readNetFromONNX(onnx);
     net.setPreferableBackend(cv::dnn::DNN_BACKEND_OPENCV);

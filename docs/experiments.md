@@ -424,25 +424,34 @@ valid regression error does not carry into the hit rate below.
 | E1 | 1.0 | 289,316 | 1,160,100 B (1132.9 KiB) | 227.6 MMAC | 455 MFLOP |
 | E7-w05 | 0.5 | 72,952 | 295,680 B (288.8 KiB) | 57.9 MMAC | 116 MFLOP |
 
-Accuracy, both backends (the two backends count *identically* on all three sets here, unlike
-E1 whose Liu4K differed by one extra row):
+Accuracy, both backends. The two backends count *identically* on all three sets here; on E1's
+Liu4K they differ by one decoded row (C++ 1155 rows / 329 extras, Python 1154 / 328), so that
+row's extras are labelled C++ / Python:
 
 | set | hit E1 | hit w05 | delta | extra/img E1 | extra/img w05 | delta |
 |---|---:|---:|---:|---:|---:|---:|
 | fa | 0.7968 | **0.8064** | +0.0080 | 0.99 | 0.87 | -0.12 |
 | gplus_ho | 1.0000 | 1.0000 | 0.0000 | 1.00 | 1.00 | 0.00 |
-| liu4k | 0.8695 | **0.8768** | +0.0073 | 3.29 / 3.28 | 3.26 | -0.03 / -0.02 |
+| liu4k | 0.8695 | **0.8768** | +0.0073 | 3.29 / 3.28 (C++ / Python) | 3.26 | -0.03 / -0.02 (C++ / Python) |
 
-The FA gain is real and not a denominator artifact: one FA image (`000000101952.jpg`, 2 dets,
-1 GT) loses its only quad at the decoder under w05, so the engine's protocol drops that image
-from both denominators (`n_gt` 501, `n_img` 99). Scored over all 502 GT on all 100 images w05
-is 404/502 = 0.8048 vs E1's 400/502 = 0.7968, and its extras are 87 over 100 images = 0.87.
+The deltas are not all on the same denominator as the two printed values in their row, so read
+them with the basis in mind. The fa hit cells are the engine's (w05 drops one image from both
+denominators: `n_gt` 501, `n_img` 99), so 0.8064 = 404/501 against E1's 0.7968 = 400/502 and
+the printed values subtract to 0.0096; the +0.0080 delta is the all-502-GT basis (404/502 =
+0.8048 vs 400/502 = 0.7968) explained below. The w05 fa extra is 0.8788 = 87/99 in the
+artifact; the 0.87 here is the all-100-image basis (87/100), so the -0.12 delta is that basis
+(0.99 - 0.87) and the 99-image basis gives -0.11. The FA gain is real and not a denominator
+artifact: one FA image (`000000101952.jpg`, 2 dets, 1 GT) loses its only quad at the decoder
+under w05, so the engine's protocol drops that image from both denominators (`n_gt` 501,
+`n_img` 99). Scored over all 502 GT on all 100 images w05 is 404/502 = 0.8048 vs E1's
+400/502 = 0.7968, and its extras are 87 over 100 images = 0.87.
 So accuracy improves or holds on every set, and the mechanism is visible in the decoder's size
-mix rather than in corner placement: on Liu4K the decoded rows go 1155 -> 1159 with 6x6
-decodes 835 -> 841 and 4x4 299 -> 290 (`corners.tsv` 1215 -> 1219 quads), i.e. the same
-cross-size score defect documented in E1 resolves differently for 4 more rows and yields 7 more
-hits and 3 fewer extras; FA moves the same way (6x6 402 -> 405, 4x4 73 -> 69, 5x5 24 -> 17,
-extras 99 -> 87).
+mix rather than in corner placement: on Liu4K the decoded rows go 1155 -> 1159 on the C++
+E1 arm (Python reads 1154 -> 1159; w05 counts identically in both arms) with 6x6 decodes
+835 -> 841 and 4x4 299 -> 290 (`corners.tsv` 1215 -> 1219 quads), i.e. the same cross-size
+score defect documented in E1 resolves differently for 4 more rows and yields 7 more hits
+and 3 fewer extras against the C++ E1 arm (326 vs 329; 2 fewer against Python's 328); FA
+moves the same way (6x6 402 -> 405, 4x4 73 -> 69, 5x5 24 -> 17, extras 99 -> 87).
 
 Latency. Measurement conditions matter for the verdict, so they are stated first: an
 unrelated multi-worker training job was running on the same host for the whole measurement,
@@ -453,26 +462,33 @@ Same probe, same decoder, `cv::getNumThreads()` = 32 (16C/32T Ryzen 9 7945HX), n
 
 | set | E1 quiet (E1.7) | E1 control now (min / median) | w05 now (min / median) | w05/E1 ratio | w05 normalised | target | verdict |
 |---|---:|---:|---:|---:|---:|---:|---|
-| fa | 3.69 | 5.77 / 6.69 | 3.20 / 4.09 | 0.55 / 0.61 | **2.0-2.3** | 2.7 | pass |
-| gplus_ho | 2.82 | 4.10 / 4.31 | 2.40 / 3.14 | 0.59 / 0.73 | **1.6-2.1** | 2.2 | pass |
+| fa | 3.69 | 5.77 / 6.69 | 3.20 / 4.09 | 0.55 / 0.61 | **2.0-2.3** | 2.7 | normalised estimate only; not measured at target (idle-host recheck needed) |
+| gplus_ho | 2.82 | 4.10 / 4.31 | 2.40 / 3.14 | 0.59 / 0.73 | **1.6-2.1** | 2.2 | normalised estimate only; not measured at target (idle-host recheck needed) |
 | liu4k | 9.66 | 17.15 / 17.78 | 10.55 / 11.44 | 0.62 / 0.64 | **5.9-7.5** | 5.3 | **fail** |
 
 Min/median are over 7 interleaved repetitions per set (the two models alternate so load drift
 hits both arms). The normalised column is `w05 x E1_quiet / E1_control` per set, i.e. the
 contemporaneous E1 arm is the load meter; the control was 1.56 / 1.45 / 1.78x its E1.7 value.
-A second, independent estimate agrees on the verdict: w05's single-thread cost, de-loaded by
-the E1 single-thread control and scaled by w05's measured 1->32 thread factor, gives fa ~2.3,
-G+HO ~1.7 and Liu4K ~7.5 ms (the two methods bracket Liu4K at 5.9-7.5). The recorded
-`runs/cpp_w05` `results.json` runs (one pass each, same load) read 4.14 / 3.07 / 10.11 ms.
+This assumes the extra load inflates both models' corner stage by the same multiplicative
+factor, uniform across the set - one assumption, stated once; the column is an estimate, not
+a measurement, so the fa and G+HO cells are normalised estimates only, neither was measured
+at target, and both need an idle-host recheck. A second, independent estimate agrees on the
+verdict: w05's single-thread cost, de-loaded by the E1 single-thread control and scaled by
+w05's measured 1->32 thread factor, gives fa ~2.3, G+HO ~1.7 and Liu4K ~7.5 ms (the two
+methods bracket Liu4K at 5.9-7.5). The recorded `runs/cpp_w05` `results.json` runs (one pass
+each, same load) read 4.14 / 3.07 / 10.11 ms.
 
 Python/ORT arm, same session (this arm is engine-overhead dominated, not model dominated):
 corner_ms E1 26.11 / 18.09 / 63.94 against w05 24.05 / 15.90 / 59.12, i.e. only 7-12% faster.
 
-**Gate: FAIL.** Latency is over target on every set as measured raw, and over on Liu4K by
-11-42% after normalisation, so w05 does not qualify as a named speed tier and the single
-accuracy model stays. Accuracy, by contrast, passes its arm outright. The extra 6x6 decodes
-and the better hit rate make w05 the better *accuracy* model on these sets, but that is not
-what this gate asked and nothing was tuned toward it.
+**Gate: FAIL.** Latency is over target on every set as measured raw, and on Liu4K it is over
+by 11-42% after normalisation; fa and G+HO clear their targets only in the normalised
+estimate, which is not a measurement. Liu4K is over target under every reading (raw,
+normalised and the de-loaded second estimate), so the joint gate fails and w05 does not
+qualify as a named speed tier; the single accuracy model stays. Accuracy, by contrast,
+passes its arm outright. The extra 6x6 decodes and the better hit rate make w05 the better
+*accuracy* model on these sets, but that is not what this gate asked and nothing was tuned
+toward it.
 
 Why a 3.9x FLOP cut buys only 1.6-1.8x wall clock: at these channel counts the graph stops
 being compute-bound and the thread pool stops scaling. Per-image p50, same session, one pass
@@ -486,12 +502,13 @@ per cell except the 32-thread row, which is the 7-rep battery (E1 / w05):
 | 16 | 7.4 / 5.0 | 4.8 / 2.8 | 21.1 / 12.9 | 0.58-0.68 |
 | 32 (default) | 5.8-6.7 / 3.2-4.1 | 4.1-4.3 / 2.4-3.1 | 17.2-17.8 / 10.6-11.4 | 0.55-0.73 |
 
-Single-threaded (so contention-free in the sense that only one core is needed, and still
-1.2-1.8x above the E1.7 single-thread values because of the same host load) the corner stage
-costs 4.81 / 5.56 / 6.82 ms per crop at width 1.0 and 1.78 / 2.03 / 2.13 ms per crop at width
-0.5 - the 2.7-3.2x the MAC ratio predicts. Going to 32 threads multiplies E1's throughput by
-5.2x but w05's by only 3.3x: 12-32 channel 3x3 GEMMs at 32x32 and 64x64 already fit in cache
-badly enough that the pool saturates on memory traffic, so the arithmetic that was removed
+Single-threaded (contention-free in the sense that only one core is needed, but still measured
+on the loaded host) width 0.5 cuts the corner stage by roughly 2.6-3.2x per crop - below the
+3.9x (227.6/57.9 MMAC) the MAC ratio predicts. The recorded 1-thread sweep behind that range
+is 29.9 / 19.3 / 85.8 ms per image at width 1.0 against 10.5 / 7.4 / 32.0 ms at width 0.5
+(`runs/scratch/ts_{set}_{model}_1.tsv`), the same det list for both arms. Going to 32 threads
+multiplies E1's throughput by 5.2x but w05's by only 3.3x: 12-32 channel 3x3 GEMMs at 32x32
+and 64x64 already fit in cache badly enough that the pool saturates on memory traffic, so the arithmetic that was removed
 cost almost nothing at full thread count. Only 65% of w05's remaining MACs are `up1` (3x3
 32->32 at 64x64), i.e. exactly the layer that does not parallelise, so further width cuts have
 the same ceiling; closing 5.3 ms on Liu4K (~0.38 ms/crop) would need a cheaper full-resolution

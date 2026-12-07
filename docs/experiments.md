@@ -394,3 +394,121 @@ $PY -m cr64.export_onnx --ckpt runs/cr64_64/best.pth --out cpp/build/ref_trained
 cpp/build/Release/cr64_parity.exe --onnx weights/cr64_64.onnx \
   --input cpp/build/ref_trained/input.bin --hm .../hm.bin --off .../off.bin --size 64
 ```
+
+## E7: width-0.5 speed tier (2026-12-08)
+
+E1.7 left the C++ corner stage 1.28-1.82x over the 2.7 / 2.2 / 5.3 ms target, with 86-87% of
+`corner_ms` inside the batched `cv::dnn` forward. The cheapest model-side lever that is not
+quantization is a narrower net: `Cr64Net(width=0.5)` (E7a) drops the graph from 227.6 to 57.9
+MMAC per 64 px crop at the same 64x64 head grid. This trains that variant with the E1 recipe
+unchanged, exports it, evaluates both backends, and applies the speed-tier gate. Decoder,
+loss, normalization, data and the 30-epoch/valid-only selection are unchanged.
+
+Recipe identical to E1 (30 epochs, batch 64, AdamW 1e-3 + cosine, focal heatmap + offset
+weight 2, min-max norm, `cache/reg64/{train,valid}`, selection on the valid split only):
+
+```
+$PY -m cr64.train --train-cache cache/reg64/train --valid-cache cache/reg64/valid \
+    --input-size 64 --norm minmax --epochs 30 --batch-size 64 --lr 1e-3 --workers 4 \
+    --width 0.5 --out runs/cr64_w05
+$PY -m cr64.export_onnx --ckpt runs/cr64_w05/best.pth --out weights/cr64_64_w05.onnx \
+    --input-size 64 --width 0.5          # parity hm=2.86e-06 off=9.09e-07
+```
+
+Best epoch 26, valid median per-corner error 0.00790 normalized (0.51 px at 64 px) against
+E1's 0.00729 (0.47 px); epoch 30 is 0.00793, so the run had plateaued like E1's. The worse
+valid regression error does not carry into the hit rate below.
+
+| variant | width | params | ONNX | MAC/crop | FLOP/crop |
+|---|---:|---:|---:|---:|---:|
+| E1 | 1.0 | 289,316 | 1,160,100 B (1132.9 KiB) | 227.6 MMAC | 455 MFLOP |
+| E7-w05 | 0.5 | 72,952 | 295,680 B (288.8 KiB) | 57.9 MMAC | 116 MFLOP |
+
+Accuracy, both backends (the two backends count *identically* on all three sets here, unlike
+E1 whose Liu4K differed by one extra row):
+
+| set | hit E1 | hit w05 | delta | extra/img E1 | extra/img w05 | delta |
+|---|---:|---:|---:|---:|---:|---:|
+| fa | 0.7968 | **0.8064** | +0.0080 | 0.99 | 0.87 | -0.12 |
+| gplus_ho | 1.0000 | 1.0000 | 0.0000 | 1.00 | 1.00 | 0.00 |
+| liu4k | 0.8695 | **0.8768** | +0.0073 | 3.29 / 3.28 | 3.26 | -0.03 / -0.02 |
+
+The FA gain is real and not a denominator artifact: one FA image (`000000101952.jpg`, 2 dets,
+1 GT) loses its only quad at the decoder under w05, so the engine's protocol drops that image
+from both denominators (`n_gt` 501, `n_img` 99). Scored over all 502 GT on all 100 images w05
+is 404/502 = 0.8048 vs E1's 400/502 = 0.7968, and its extras are 87 over 100 images = 0.87.
+So accuracy improves or holds on every set, and the mechanism is visible in the decoder's size
+mix rather than in corner placement: on Liu4K the decoded rows go 1155 -> 1159 with 6x6
+decodes 835 -> 841 and 4x4 299 -> 290 (`corners.tsv` 1215 -> 1219 quads), i.e. the same
+cross-size score defect documented in E1 resolves differently for 4 more rows and yields 7 more
+hits and 3 fewer extras; FA moves the same way (6x6 402 -> 405, 4x4 73 -> 69, 5x5 24 -> 17,
+extras 99 -> 87).
+
+Latency. Measurement conditions matter for the verdict, so they are stated first: an
+unrelated multi-worker training job was running on the same host for the whole measurement,
+which cost roughly 10 of 32 logical CPUs. Because of that the E1 control was re-measured in
+the same session and the w05 numbers are reported both raw and normalised by that control.
+Same probe, same decoder, `cv::getNumThreads()` = 32 (16C/32T Ryzen 9 7945HX), no
+`setNumThreads` call, no warmup image, `imread` outside the timer, `corner_ms` = per-image p50.
+
+| set | E1 quiet (E1.7) | E1 control now (min / median) | w05 now (min / median) | w05/E1 ratio | w05 normalised | target | verdict |
+|---|---:|---:|---:|---:|---:|---:|---|
+| fa | 3.69 | 5.77 / 6.69 | 3.20 / 4.09 | 0.55 / 0.61 | **2.0-2.3** | 2.7 | pass |
+| gplus_ho | 2.82 | 4.10 / 4.31 | 2.40 / 3.14 | 0.59 / 0.73 | **1.6-2.1** | 2.2 | pass |
+| liu4k | 9.66 | 17.15 / 17.78 | 10.55 / 11.44 | 0.62 / 0.64 | **6.2-7.5** | 5.3 | **fail** |
+
+Min/median are over 7 interleaved repetitions per set (the two models alternate so load drift
+hits both arms). The normalised column is `w05 x E1_quiet / E1_control` per set, i.e. the
+contemporaneous E1 arm is the load meter; the control was 1.56 / 1.45 / 1.78x its E1.7 value.
+A second, independent estimate agrees on the verdict: w05's single-thread cost, de-loaded by
+the E1 single-thread control and scaled by w05's measured 1->32 thread factor, gives fa ~2.3,
+G+HO ~1.7 and Liu4K ~7.5 ms (the two methods bracket Liu4K at 6.2-7.5). The recorded
+`runs/cpp_w05` `results.json` runs (one pass each, same load) read 4.14 / 3.07 / 10.11 ms.
+
+Python/ORT arm, same session (this arm is engine-overhead dominated, not model dominated):
+corner_ms E1 26.11 / 18.09 / 63.94 against w05 24.05 / 15.90 / 59.12, i.e. only 7-12% faster.
+
+**Gate: FAIL.** Latency is over target on every set as measured raw, and over on Liu4K by
+17-42% after normalisation, so w05 does not qualify as a named speed tier and the single
+accuracy model stays. Accuracy, by contrast, passes its arm outright. The extra 6x6 decodes
+and the better hit rate make w05 the better *accuracy* model on these sets, but that is not
+what this gate asked and nothing was tuned toward it.
+
+Why a 3.9x FLOP cut buys only 1.6-1.8x wall clock: at these channel counts the graph stops
+being compute-bound and the thread pool stops scaling. Per-image p50, same session, one pass
+per cell except the 32-thread row, which is the 7-rep battery (E1 / w05):
+
+| threads | fa | gplus_ho | liu4k | w05/E1 |
+|---|---:|---:|---:|---:|
+| 1 | 29.9 / 10.5 | 19.3 / 7.4 | 85.8 / 32.0 | 0.35-0.39 |
+| 4 | 11.0 / 4.7 | 8.9 / 4.2 | 35.7 / 16.4 | 0.43-0.47 |
+| 8 | 9.7 / 5.5 | 5.9 / 2.9 | 27.8 / 13.5 | 0.49-0.57 |
+| 16 | 7.4 / 5.0 | 4.8 / 2.8 | 21.1 / 12.9 | 0.58-0.68 |
+| 32 (default) | 5.8-6.7 / 3.2-4.1 | 4.1-4.3 / 2.4-3.1 | 17.2-17.8 / 10.6-11.4 | 0.55-0.73 |
+
+Single-threaded (so contention-free in the sense that only one core is needed, and still
+1.2-1.8x above the E1.7 single-thread values because of the same host load) the corner stage
+costs 4.81 / 5.56 / 6.82 ms per crop at width 1.0 and 1.78 / 2.03 / 2.13 ms per crop at width
+0.5 - the 2.7-3.2x the MAC ratio predicts. Going to 32 threads multiplies E1's throughput by
+5.2x but w05's by only 3.3x: 12-32 channel 3x3 GEMMs at 32x32 and 64x64 already fit in cache
+badly enough that the pool saturates on memory traffic, so the arithmetic that was removed
+cost almost nothing at full thread count. Only 65% of w05's remaining MACs are `up1` (3x3
+32->32 at 64x64), i.e. exactly the layer that does not parallelise, so further width cuts have
+the same ceiling; closing 5.3 ms on Liu4K (~0.38 ms/crop) would need a cheaper full-resolution
+block or quantization, both out of scope. ORT shows the same saturation: the Python arm gains
+only 7-12% despite the 3.9x FLOP cut.
+
+Commands (`runs/` and `weights/` are local, not committed):
+
+```
+for S in fa gplus_ho liu4k; do
+  $PY -m cr64.evaluate --set $S --onnx weights/cr64_64_w05.onnx --backend python --out runs/e7_w05/$S
+  $PY -m cr64.evaluate --set $S --onnx weights/cr64_64_w05.onnx --backend cpp    --out runs/cpp_w05/$S
+  $PY -m cr64.evaluate --set $S --onnx weights/cr64_64.onnx      --backend python --out runs/e7_py_e1sess/$S
+  $PY -m cr64.evaluate --set $S --onnx weights/cr64_64.onnx      --backend cpp    --out runs/cpp_e1sess/$S
+done
+# timing battery: 7 interleaved repetitions, default threads, probe only (no decode step)
+cpp/build/Release/cr64_probe.exe --in runs/cpp_e1sess/$S/dets.tsv --out /tmp/c.tsv \
+  --onnx weights/cr64_64_w05.onnx --time /tmp/t.tsv
+# thread sweep adds --threads 1|4|8|16
+```

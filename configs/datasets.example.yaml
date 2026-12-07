@@ -1,0 +1,5 @@
+# Copy to configs/datasets.yaml and set local dataset roots.
+# Image keys in assets/dets are relative to these roots.
+fa: /path/to/flyingarucov2
+gplus_ho: /path/to/gplus_aruco
+liu4k: /path/to/liu4k/liu4k_markers_1024

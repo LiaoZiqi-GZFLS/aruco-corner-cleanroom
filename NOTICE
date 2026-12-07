@@ -1,0 +1,10 @@
+cr64 clean-room ArUco corner model
+Copyright 2026 the cr64 authors
+
+This repository is an independent implementation. It contains no code or
+weights from DeepArUco / DeepArUco++.
+
+Training data (CC-BY-4.0, attribution required):
+- FlyingArUco v2 Dataset, Zenodo 10.5281/zenodo.14053985,
+  Berral-Soler, Munoz-Salinas, Medina-Carnicer, Marin-Jimenez.
+- reg_luma_bc, derived from the same Zenodo record, CC-BY-4.0.

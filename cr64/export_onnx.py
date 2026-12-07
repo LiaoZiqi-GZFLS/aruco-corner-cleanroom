@@ -22,10 +22,28 @@ import torch
 from cr64.model import Cr64Net
 
 OPSET = 17
+STRIDE = 8  # three stride-2 stages; the three x2 upsamples mirror them exactly
+
+
+def _check_size(input_size: int) -> None:
+    """Reject sizes the stride-2 stages and x2 upsamples cannot mirror.
+
+    Heads only land back on the input grid when ``input_size`` is a multiple of
+    8. Anything else either dies inside the decoder ``Concat`` (e.g. 65 -> 33/17/9
+    -> 18 vs 17) or, for ``input_size % 8 in (5, 6, 7)``, silently rounds the
+    heads up to the next multiple of 8 (63 -> 64), which breaks the
+    ``(cell + off) / S`` contract in ``cr64.decode``.
+    """
+    if input_size <= 0 or input_size % STRIDE:
+        raise SystemExit(
+            f"--input-size must be a positive multiple of {STRIDE}, got "
+            f"{input_size}: the stages downsample by {STRIDE} and the heads are "
+            f"upsampled back by {STRIDE}, so any other size moves the head grid")
 
 
 def export(ckpt: str, out: str, input_size: int = 64) -> tuple[Path, Cr64Net]:
     """Write ``out``; return its path and the eval-mode net used for parity."""
+    _check_size(input_size)
     model = Cr64Net()
     model.load_state_dict(torch.load(ckpt, map_location="cpu"))
     model.eval()

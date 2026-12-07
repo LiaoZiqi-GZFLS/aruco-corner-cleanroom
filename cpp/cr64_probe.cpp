@@ -10,7 +10,10 @@
 // is dropped, so each output row is a decodable marker.
 //
 // corner_ms is per image and covers crop, resize, normalize, forward and decode
-// for every box of that image; imread is outside the timer on purpose.
+// for every box of that image; imread is outside the timer on purpose. It is
+// emitted on every corners row of that image and, with --time, also on a
+// one-line-per-image timing TSV, so an image whose boxes all fail the gate still
+// contributes its cost to the latency distribution.
 #include <opencv2/dnn.hpp>
 #include <opencv2/imgcodecs.hpp>
 #include <opencv2/imgproc.hpp>
@@ -152,7 +155,7 @@ static bool decodeOne(const cv::Mat &hm, const cv::Mat &off, int n, int s,
 }
 
 int main(int argc, char **argv) {
-    std::string inPath, outPath, onnx;
+    std::string inPath, outPath, onnx, timePath;
     int crop = 64;
     double expand = 0.2;
     float scoreThr = 0.2f, massMin = 1.0f, massMax = 80.0f;
@@ -161,6 +164,7 @@ int main(int argc, char **argv) {
         if (a == "--in" && i + 1 < argc) inPath = argv[++i];
         else if (a == "--out" && i + 1 < argc) outPath = argv[++i];
         else if (a == "--onnx" && i + 1 < argc) onnx = argv[++i];
+        else if (a == "--time" && i + 1 < argc) timePath = argv[++i];
         else if (a == "--crop" && i + 1 < argc) crop = std::stoi(argv[++i]);
         else if (a == "--expand" && i + 1 < argc) expand = std::stod(argv[++i]);
         else if (a == "--score-thr" && i + 1 < argc) scoreThr = std::stof(argv[++i]);
@@ -169,8 +173,9 @@ int main(int argc, char **argv) {
     }
     if (inPath.empty() || outPath.empty() || onnx.empty()) {
         std::cerr << "usage: cr64_probe --in dets.tsv --out corners.tsv "
-                     "--onnx model.onnx [--crop 64] [--expand 0.2] "
-                     "[--score-thr 0.2] [--mass-min 1] [--mass-max 80]\n";
+                     "--onnx model.onnx [--time times.tsv] [--crop 64] "
+                     "[--expand 0.2] [--score-thr 0.2] [--mass-min 1] "
+                     "[--mass-max 80]\n";
         return 2;
     }
 
@@ -211,6 +216,16 @@ int main(int argc, char **argv) {
         std::cerr << "cannot write " << outPath << "\n";
         return 2;
     }
+    // Optional per-image timing TSV: one `image \t corner_ms` line for every
+    // image that was read and processed, accepted boxes or not.
+    std::ofstream timeOut;
+    if (!timePath.empty()) {
+        timeOut.open(timePath);
+        if (!timeOut) {
+            std::cerr << "cannot write " << timePath << "\n";
+            return 2;
+        }
+    }
     std::vector<double> times;
     size_t kept = 0;
     for (const auto &g : groups) {
@@ -232,6 +247,7 @@ int main(int argc, char **argv) {
             crops.push_back(c);
             rects.push_back(rc);
         }
+        std::vector<std::pair<size_t, Quad>> found;
         if (!crops.empty()) {
             cv::Mat blob;
             cv::dnn::blobFromImages(crops, blob, 1.0, cv::Size(crop, crop),
@@ -253,28 +269,31 @@ int main(int argc, char **argv) {
                           << " crops at " << crop << "px\n";
                 return 4;
             }
-            std::vector<std::pair<size_t, Quad>> found;
             for (size_t k = 0; k < crops.size(); ++k) {
                 Quad q;
                 if (decodeOne(outs[0], outs[1], int(k), crop, scoreThr,
                               massMin, massMax, q))
                     found.emplace_back(k, q);
             }
-            const double ms = std::chrono::duration<double, std::milli>(
-                                  std::chrono::steady_clock::now() - t0).count();
-            for (const auto &f : found) {
-                const cv::Rect &rc = rects[f.first];
-                out << g.image << '\t' << g.detMs << '\t' << ms;
-                for (int c = 0; c < 4; ++c) {
-                    float x = rc.x + f.second[c].x * rc.width;
-                    float y = rc.y + f.second[c].y * rc.height;
-                    out << '\t' << x << ' ' << y;
-                }
-                out << '\n';
-                ++kept;
-            }
-            times.push_back(ms);
         }
+        // One measurement per processed image, taken after forward and decode,
+        // so it is recorded even when nothing survived the gates (including a
+        // zero-crop image, whose cost is just the crop loop).
+        const double ms = std::chrono::duration<double, std::milli>(
+                              std::chrono::steady_clock::now() - t0).count();
+        for (const auto &f : found) {
+            const cv::Rect &rc = rects[f.first];
+            out << g.image << '\t' << g.detMs << '\t' << ms;
+            for (int c = 0; c < 4; ++c) {
+                float x = rc.x + f.second[c].x * rc.width;
+                float y = rc.y + f.second[c].y * rc.height;
+                out << '\t' << x << ' ' << y;
+            }
+            out << '\n';
+            ++kept;
+        }
+        times.push_back(ms);
+        if (timeOut) timeOut << g.image << '\t' << ms << '\n';
     }
     std::sort(times.begin(), times.end());
     double p50 = times.empty() ? 0 : times[times.size() / 2];

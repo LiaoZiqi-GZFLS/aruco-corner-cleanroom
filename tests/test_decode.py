@@ -20,30 +20,57 @@ def _input_from_corners(c, size=S, sigma_div=6.0):
         r, cix = cells[k, 1], cells[k, 0]
         off_logits[2 * k, r, cix] = _logit(off[k, 0])
         off_logits[2 * k + 1, r, cix] = _logit(off[k, 1])
-    return hm_logits.astype(np.float32), off_logits, cells
+    return hm_logits.astype(np.float32), off_logits, off, cells
+
+
+def _frac(q, size=S):
+    """Sub-cell part of decoded corners: exactly what the offset heads encode."""
+    px = np.asarray(q, np.float32) * size
+    return (px - np.floor(px)).astype(np.float32)
 
 
 def test_roundtrip_argmax_and_gated():
-    hm, off, cells = _input_from_corners(CORNERS)
-    argmax = decode_argmax(hm, off)
+    hm, off_logits, off, cells = _input_from_corners(CORNERS)
+    argmax = decode_argmax(hm, off_logits)
     np.testing.assert_allclose(argmax, CORNERS, atol=1.5 / S)
     np.testing.assert_array_equal(np.floor(argmax * S), cells)
-    gated = decode_heatmaps(hm, off, score_thr=0.2)
+    np.testing.assert_allclose(_frac(argmax), off, atol=1e-5)
+    gated = decode_heatmaps(hm, off_logits, score_thr=0.2)
     assert gated is not None
     np.testing.assert_allclose(gated, CORNERS, atol=1.5 / S)
     np.testing.assert_array_equal(np.floor(gated * S), cells)
+    np.testing.assert_allclose(_frac(gated), off, atol=1e-5)
+    # Guard the guard: a transposed offset axis keeps both floor(q*S)==cells and
+    # the 1.5/S corner tolerance (the error is only off/64 <= 0.0156 per axis),
+    # so only the offset comparison above and this mutation check see it.
+    assert not np.allclose(_frac(gated), off[:, ::-1], atol=1e-5)
 
 
 def test_missing_channel_returns_none():
-    hm, off, _ = _input_from_corners(CORNERS)
+    hm, off_logits, _, _ = _input_from_corners(CORNERS)
     hm[3] = -20.0
-    assert decode_heatmaps(hm, off) is None
+    assert decode_heatmaps(hm, off_logits) is None
+
+
+def test_low_amplitude_nonflat_channel_returns_none():
+    """Signal present but no peak above ``score_thr``: reject via the peak path.
+
+    The channel is not flat (so the flat early exit cannot be what rejects it),
+    but every cell stays below ``score_thr``, leaving zero candidates.
+    """
+    hm, off_logits, _, _ = _input_from_corners(CORNERS)
+    hm[3] = -2.0
+    hm[3, 10, 10] += 0.5  # sigmoid(-1.5) = 0.18 < score_thr = 0.2
+    hm_3 = decode.sigmoid(hm[3])
+    assert not decode._flat(hm_3)
+    assert float(hm_3.max()) < 0.2
+    assert decode_heatmaps(hm, off_logits) is None
 
 
 def test_bowtie_rejected():
     c = np.array([[0.2, 0.2], [0.8, 0.8], [0.2, 0.8], [0.8, 0.2]], np.float32)
-    hm, off, _ = _input_from_corners(c)
-    assert decode_heatmaps(hm, off) is None
+    hm, off_logits, _, _ = _input_from_corners(c)
+    assert decode_heatmaps(hm, off_logits) is None
 
 
 def test_flat_channel_returns_none_without_scanning(monkeypatch):
@@ -52,7 +79,7 @@ def test_flat_channel_returns_none_without_scanning(monkeypatch):
     Rejecting it must not depend on enumerating the full 4096-cell plateau: the
     mass scan is what made an early-training crop cost ~16k ``_mass`` calls.
     """
-    hm, off, _ = _input_from_corners(CORNERS)
+    hm, off_logits, _, _ = _input_from_corners(CORNERS)
     hm[0] = 0.0
     calls = []
     real_mass = decode._mass
@@ -62,10 +89,11 @@ def test_flat_channel_returns_none_without_scanning(monkeypatch):
         return real_mass(*args, **kwargs)
 
     monkeypatch.setattr(decode, "_mass", counting_mass)
-    assert decode_heatmaps(hm, off) is None
+    assert decode_heatmaps(hm, off_logits) is None
     assert calls == []
-    # All four channels flat: no peak anywhere, still rejected.
-    assert decode_heatmaps(np.zeros_like(hm), off) is None
+    # All four channels flat: no peak anywhere, still rejected without a scan.
+    assert decode_heatmaps(np.zeros_like(hm), off_logits) is None
+    assert calls == []
 
 
 def test_argmax_never_rejects():

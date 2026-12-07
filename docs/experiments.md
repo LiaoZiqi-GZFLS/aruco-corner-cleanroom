@@ -290,3 +290,107 @@ images through the dataset root); `boxes`, `det_ms` and the image set are byte-i
 AGPL: `deeparuco`, `reg_hmap_8.h5` and the dumped corners exist only in the local workspace.
 No AGPL code, weights, corner JSON/TSV or per-run numbers are committed as artifacts; only
 the comparison above is recorded.
+
+## E1.7: C++ corner latency vs the reference C++ target (2026-12-07)
+
+The design gate has two latency arms; E1 only ever measured the Python one. This runs the
+same trained checkpoint (`weights/cr64_64.onnx`) through the C++ corner path
+(`cpp/build/Release/cr64_probe.exe` + `cpp/build/Release/decode_bench.exe`), states the
+execution settings, and profiles where the time goes. No quantization, no model change, no
+corner retraining: the only edits are in the probe's decode/preprocess loops and its
+threading knobs, and every variant emits bit-identical corners (verified below).
+
+Trained-checkpoint parity first, because Task 8 only had a random-init checkpoint. Re-export
+from `runs/cr64_64/best.pth` is byte-identical to the shipped ONNX (sha256
+`3a48dccb...5207f8`), so the file under test is exactly the trained weights:
+
+| head | max abs logit | cv::dnn vs PyTorch | ORT vs PyTorch | gate |
+|---|---:|---:|---:|---:|
+| hm | 7.257 | 3.81e-06 | 2.62e-06 | 1e-3 |
+| off | 1.187 | 1.55e-06 | 5.66e-07 | 1e-3 |
+
+So the trained graph agrees to 5.3e-07 of the logit range, i.e. ~260x inside the gate - the
+random-checkpoint 4.5e-08 of T9 was not hiding a `Resize`/`half_pixel` problem.
+
+Latency (corner_ms is the per-image p50 over all 100 images, crop + resize + normalize +
+forward + decode for **every** box of that image; `imread` is outside the timer; thread count
+= `cv::getNumThreads()` = 32 on a 16C/32T Ryzen 9 7945HX, no `setNumThreads` call and no
+warmup image in the reported runs):
+
+| set | boxes/img | hit | extra/img | det_ms | corner_ms | dec_ms | total_ms | C++ target | vs target |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| fa | 5.32 | 0.797 | 0.99 | 13.4 | 3.69 | 3.48 | 20.7 | 2.7 | 1.37x over |
+| gplus_ho | 3.00 | 1.000 | 1.00 | 14.8 | 2.82 | 2.42 | 20.1 | 2.2 | 1.28x over |
+| liu4k | 14.02 | 0.869 | 3.29 | 185.3 | 9.66 | 9.30 | 205.5 | 5.3 | 1.82x over |
+
+Same-session Python/ORT arm for the corner stage only (same dets, same decoder, same
+`results.json` code path): corner_ms 14.43 / 9.92 / 41.20, total_ms 31.0 / 27.4 / 237.3. So
+`cv::dnn` is 3.9x / 3.5x / 4.3x faster than ORT, and the corner stage is no longer the
+dominant bucket on Liu4K (detection 185 ms is). Counting is identical between the two
+backends on fa and G+HO (hit 0.797 / 1.000, extra 0.99 / 1.00); Liu4K differs by exactly one
+extra row (3.29 vs 3.28) from a sub-pixel quad difference between the backends, not from
+timing.
+
+Run-to-run spread (5 measurements per set, same binary): fa 3.69-3.89 (median 3.83), G+HO
+2.77-2.90 (2.82), Liu4K 9.55-9.70 (9.62), i.e. +/-3%. The table above quotes the
+`runs/cpp/*/results.json` runs (3.69 / 2.82 / 9.66).
+
+**Gate: FAIL.** All three sets are over the reference C++ target (2.7 / 2.2 / 5.3). The
+breakdown says why, and which levers were measured:
+
+| set | pre p50 | forward p50 | decode p50 | sum | corner p50 |
+|---|---:|---:|---:|---:|---:|
+| fa | 0.14 | 3.30 | 0.37 | 3.81 | 3.83 |
+| gplus_ho | 0.10 | 2.37 | 0.28 | 2.75 | 2.82 |
+| liu4k | 0.51 | 8.09 | 0.80 | 9.40 | 9.62 |
+
+86-87% of corner_ms is the single batched `cv::dnn` forward. Levers, all measured on all
+three sets (corner_ms p50, fa / G+HO / Liu4K; single runs, so compare within the +/-3%
+spread above):
+
+| lever | setting | measured | verdict |
+|---|---|---|---|
+| `cv::setNumThreads` | 1 / 4 / 8 / 16 / 32(all, default) | 21.0/13.4/62.7 -> 7.4/4.8/24.8 -> 4.8/3.1/15.0 -> 4.1/3.0/9.7 -> **4.1/3.0/9.7 (medians 3.83/2.82/9.62)** | all logical CPUs is best; monotone, no knee to exploit |
+| `enableWinograd` | forced off / forced on / untouched | 3.77/2.93/9.53 / 4.06/2.73/9.64 / 4.1/3.0/9.7 | no effect inside the +/-3% noise |
+| warmup image | 1 untimed forward before the loop | 3.77/2.89/9.61 | no effect on a 100-image p50 |
+| crop-level workers | W=4,T=1 / W=16,T=1 / W=2,T=16 / W=4,T=8 / W=8,default | 8.7/5.3/21.8 / 5.2/4.9/9.2 / 5.2/3.5/14.7 / 5.5/4.2/15.1 / 7.1/3.7/11.6 | all slower: OpenCV's built-in pool does not share workers between concurrent `forward()` calls, so N nets just oversubscribe it |
+| decode: sigmoid once per cell | thread-local plane instead of ~10x `exp()` per cell | 0.59/0.38/1.14 -> 0.37/0.28/0.80 | kept (-37%/-27%/-30% of the decode bucket) |
+| preprocess buffers | reuse the resize buffer per image | 0.15/0.09/0.52 -> 0.14/0.10/0.51 | kept (noise-level; no output change) |
+
+The forward is compute-bound, not overhead-bound: the graph is 455 MFLOP per 64 px crop
+(`up1` 3x3 64->64 at 64x64 alone is 151 MMAC = 66%, `up2` 17%, `fuse` 7%), the measured cost
+is 0.62 / 0.79 / 0.58 ms per crop (fa / G+HO / Liu4K), and single-threaded the same forward
+runs at 3.9 ms/crop = 116 GFLOPS on one Zen4 core, i.e. already at single-core peak. Hitting
+2.7 ms on `fa` would need ~0.44 ms/crop (1.6x the achieved all-core throughput) and 5.3 ms
+on Liu4K would need ~0.30 ms/crop (2.3x). Since every thread / winograd / batching knob is
+measured above and none moves it, the remaining gap is the model's arithmetic plus engine
+efficiency, and it can only be closed by a cheaper net or by quantization - both out of scope
+for this task. For context, the reference net is also cheaper per image than cr64 on the
+Python arm (E1.6: 9.8 / 7.5 / 17.3 ms TF FP32), so part of the target's margin is the
+reference model, not the C++ engine.
+
+Accuracy is independent of the timing configuration: the probe was run with
+threads 1 / 8 / all, winograd forced on, 4 crop-workers and 1 warmup forward, and for all
+three sets the `corners.tsv` columns after `corner_ms` (image, det_ms and the 8 coordinates)
+are byte-identical to the default run - 517 / 300 / 1215 rows, so hit and extra/img are the
+same numbers in every row of the lever table.
+
+Commands (`runs/` and `weights/` are local, not committed; `--profile` is the new
+per-phase p50 flag, `--threads/--winograd/--warmup/--workers` are the lever knobs):
+
+```
+for S in fa gplus_ho liu4k; do
+  $PY -m cr64.evaluate --set $S --onnx weights/cr64_64.onnx --backend cpp --out runs/cpp/$S
+  $PY -m cr64.evaluate --set $S --onnx weights/cr64_64.onnx --backend python --out runs/py/$S
+done
+# phase split + lever sweep (dets.tsv is what evaluate.py writes in the same out dir)
+cpp/build/Release/cr64_probe.exe --in runs/cpp/fa/dets.tsv --out /tmp/c.tsv \
+  --onnx weights/cr64_64.onnx --time /tmp/t.tsv --profile
+cpp/build/Release/cr64_probe.exe ... --threads 8 --profile
+cpp/build/Release/cr64_probe.exe ... --winograd 1 --profile
+cpp/build/Release/cr64_probe.exe ... --workers 4 --threads 8 --profile
+# trained-checkpoint parity
+$PY -m cr64.export_onnx --ckpt runs/cr64_64/best.pth --out cpp/build/ref_trained/model.onnx
+cpp/build/Release/cr64_parity.exe --onnx weights/cr64_64.onnx \
+  --input cpp/build/ref_trained/input.bin --hm .../hm.bin --off .../off.bin --size 64
+```

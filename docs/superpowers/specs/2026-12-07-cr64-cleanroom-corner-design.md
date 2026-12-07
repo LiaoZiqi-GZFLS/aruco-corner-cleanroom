@@ -107,9 +107,10 @@ DeepArUco 角点阶段的可观察行为：
 - stage2：Conv3×3 s2，48 通道，BN+ReLU
 - stage3：Conv3×3 s2，64 通道，BN+ReLU
 - stage3 后：2× Conv3×3 64 通道
-- 上采样 ×2 回到 /2：`Resize`（双线性，opset 17）+ Conv3×3
-- 与 stage2 特征 skip 拼接（Concat）+ Conv3×3
-- 上采样 ×2 回到 /1：`Resize` + Conv3×3
+- 上采样 /8→/4：`Resize`（双线性，opset 17）+ Conv3×3
+- 与 stage2（/4，48 通道）skip 拼接（Concat，112→64）+ Conv3×3
+- 上采样 /4→/2：`Resize` + Conv3×3
+- 上采样 /2→/1：`Resize` + Conv3×3
 - 双头 1×1：4 通道热图 logits；8 通道亚像素偏移 logits（解码侧 sigmoid）
 
 不使用 ConvTranspose，规避 OpenCV 4.13 导入器限制，并保持 `cv::dnn` CPU 路径稳定。热图分辨率与输入同尺寸（64→64；96→96）。

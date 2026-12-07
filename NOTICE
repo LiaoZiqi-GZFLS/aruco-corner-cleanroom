@@ -4,7 +4,20 @@ Copyright 2026 the cr64 authors
 This repository is an independent implementation. It contains no code or
 weights from DeepArUco / DeepArUco++.
 
+Code license: Apache-2.0 (see LICENSE).
+Model file license (weights/cr64_64.onnx, weights/cr64_64.pth): Apache-2.0,
+same as the code. They are trained weights derived from the CC-BY-4.0 data
+attributed below; the data attribution applies to them, the images themselves
+are not redistributed here.
+
+No AGPL-3.0 artifact is included: no DeepArUco code, no reg_hmap_8.h5, no
+export, corner dump or per-run output derived from it. DeepArUco appears only
+as a measured reference score in README.md and docs/experiments.md.
+
 Training data (CC-BY-4.0, attribution required):
 - FlyingArUco v2 Dataset, Zenodo 10.5281/zenodo.14053985,
   Berral-Soler, Munoz-Salinas, Medina-Carnicer, Marin-Jimenez.
 - reg_luma_bc, derived from the same Zenodo record, CC-BY-4.0.
+
+Evaluation assets (detector, md64 decoder, frozen dets/gt) are project-owned
+and distributed under Apache-2.0 with this repository; see assets/ASSETS.md.

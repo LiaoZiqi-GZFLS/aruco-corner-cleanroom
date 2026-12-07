@@ -6,5 +6,6 @@ cache/
 runs/
 cpp/build/
 configs/datasets.yaml
-weights/
+# E7 width-0.5 variant: negative result, kept local and not published
+weights/cr64_64_w05.onnx
 !assets/decoder/md64_dict.onnx

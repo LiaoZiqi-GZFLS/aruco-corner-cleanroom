@@ -1,3 +1,17 @@
+## Summary (read first)
+
+The binding comparison is the **same-assets reference** of E1.6: the DeepArUco corner stage
+re-scored on the frozen dets, the same `md64` decoder and the same hit@10 px protocol,
+giving .904 / 1.000 / .856 hit with 0.60 / 0.99 / 3.74 extra per image. The historical
+`.904 / 1.000 / .835` of the design spec is superseded. Against that reference cr64 (E1) is
+**.797 / 1.000 / .869** hit with **0.99 / 1.00 / 3.28** extra, and the C++ corner stage is
+**3.69 / 2.82 / 9.66 ms** against the 2.7 / 2.2 / 5.3 ms target - **NOT ACCEPTED**: FA hit
+and FA extra fail, G+HO is equal, Liu4K leads, and all three latency cells fail (the
+Python/ORT arm misses its targets too). The FA gap is decoder-side (E1, E1.6); the
+candidate fixes tried against it (E1.5 top-4, E8 multi-scale) and the width-0.5 speed tier
+(E7) are all negative. The acceptance table lives in `README.md`; each experiment below is
+self-contained with its own gate, attribution and commands.
+
 ## E1: 64px baseline (2026-12-07)
 
 | set | hit | extra/img | corner_ms | total_ms |
@@ -265,7 +279,8 @@ corner placement: chasing GT-corner accuracy will not close FA, so the candidate
 per-size calibration of the decoder score (E1.5's lead, still untuned) or making the quad
 decode-optimal per marker rather than GT-optimal.
 
-Commands (`runs/` is gitignored; the AGPL tool, weights and the dumped corners stay local):
+Commands (`runs/` is gitignored; the AGPL tool, `reg_hmap_8.h5` and the dumped corners
+stay local):
 
 ```
 TF=../opt_Aruco/.venv_tf/Scripts/python.exe
@@ -375,8 +390,9 @@ three sets the `corners.tsv` columns after `corner_ms` (image, det_ms and the 8 
 are byte-identical to the default run - 517 / 300 / 1215 rows, so hit and extra/img are the
 same numbers in every row of the lever table.
 
-Commands (`runs/` and `weights/` are local, not committed; `--profile` is the new
-per-phase p50 flag, `--threads/--winograd/--warmup/--workers` are the lever knobs):
+Commands (`runs/` is gitignored; `weights/cr64_64.onnx` is shipped in this repo;
+`--profile` is the new per-phase p50 flag, `--threads/--winograd/--warmup/--workers` are
+the lever knobs):
 
 ```
 for S in fa gplus_ho liu4k; do
@@ -515,7 +531,8 @@ the same ceiling; closing 5.3 ms on Liu4K (~0.38 ms/crop) would need a cheaper f
 block or quantization, both out of scope. ORT shows the same saturation: the Python arm gains
 only 7-12% despite the 3.9x FLOP cut.
 
-Commands (`runs/` and `weights/` are local, not committed):
+Commands (`runs/` is gitignored; the width-0.5 ONNX is a negative result and stays local,
+the shipped weights are the width-1.0 accuracy model):
 
 ```
 for S in fa gplus_ho liu4k; do
@@ -629,8 +646,8 @@ goes 4.7 -> 24.9 ms (5.3x, 3 reps, steady state after a 7.4 / 39.0 ms first rep)
 which against E1's FA `total_ms` budget (39.0 ms, python arm) is not viable for a 1.6 pt gain
 even if the gate had passed.
 
-Commands (`runs/` and `weights/` are local, not committed; the reference corners and the AGPL
-model stay local as in E1.6):
+Commands (`runs/` is gitignored and `weights/cr64_64.onnx` is shipped; the reference
+corners and the AGPL model stay local as in E1.6):
 
 ```
 # rebuild (cmake is not on PATH on this host; the generated solution is what builds)

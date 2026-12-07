@@ -1,0 +1,258 @@
+"""hit@tol / extra-per-image evaluation over the frozen assets.
+
+Protocol (the ``opt_Aruco`` ``eval_cpp`` convention): the corner stage consumes
+the frozen detection boxes and never reruns detection. A prediction hits when a
+GT marker of the same id on the same image has a mean corner distance within
+``tolerance``; a prediction that matches nothing is an extra. Ground truth is
+counted only on images that produced at least one decoded marker, so a failed
+corner stage cannot be hidden by diluting the denominator; the unconditional
+total is reported separately as ``n_gt_all``.
+
+Two backends produce the corners: ``python`` (ORT via ``cr64.infer``) and
+``cpp`` (``cpp/build/Release/cr64_probe.exe``, whose ``--time`` sidecar carries
+the per-image ``corner_ms``). Both then share one decoder,
+``cpp/build/Release/decode_bench.exe`` with ``assets/decoder/md64_dict.onnx``,
+so decoded ids are comparable across backends.
+"""
+
+import argparse
+import json
+import os
+import statistics
+import subprocess
+import sys
+from pathlib import Path
+
+import numpy as np
+import yaml
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from cr64.infer import CornerRunner  # noqa: E402
+
+ENV = {"fa": "CR64_FA_ROOT", "gplus_ho": "CR64_GPLUS_ROOT",
+       "liu4k": "CR64_LIU_ROOT"}
+# Both C++ tools link OpenCV, so their runtime directory has to be on the child
+# PATH; override with CR64_OPENCV_BIN when OpenCV lives elsewhere.
+OPENCV_BIN = Path(os.environ.get("CR64_OPENCV_BIN",
+                                 "C:/opencv_pkg5/opencv/build/x64/vc16/bin"))
+
+
+def dataset_root(set_name, config="configs/datasets.yaml"):
+    """Local image root for a set: environment override, then the config file."""
+    cfg_path = Path(config)
+    if not cfg_path.is_absolute():
+        cfg_path = ROOT / cfg_path
+    cfg = {}
+    if cfg_path.exists():
+        cfg = yaml.safe_load(cfg_path.read_text(encoding="utf-8")) or {}
+    root = os.environ.get(ENV[set_name]) or cfg.get(set_name)
+    if not root:
+        raise SystemExit(f"set {ENV[set_name]} or {cfg_path}")
+    return Path(root)
+
+
+def quad_dist(a, b):
+    """Mean corner distance, minimal over the 4 rotations and 2 traversals.
+
+    ArUco corner order is only defined up to the quad's cyclic start and its
+    winding, and both the corner stage and the GT can pick either, so the
+    distance folds out the ambiguity instead of punishing it.
+    """
+    a = np.asarray(a, np.float32).reshape(4, 2)
+    b = np.asarray(b, np.float32).reshape(4, 2)
+    best = 1e9
+    for f in (b, b[::-1]):
+        for k in range(4):
+            best = min(best, float(np.linalg.norm(
+                a - np.roll(f, k, axis=0), axis=1).mean()))
+    return best
+
+
+def score(preds, gt, tol=10.0):
+    """``{img: [(id, quad)]}`` vs ``{img: [gt_box]}`` -> hit rate and extras.
+
+    ``n_gt`` counts GT only on images present in ``preds`` (i.e. images with at
+    least one decoded marker); each GT may be claimed once, and a prediction
+    that claims nothing is an extra.
+    """
+    n_gt = hit = extra = 0
+    for key, items in preds.items():
+        gb = gt.get(key, [])
+        n_gt += len(gb)
+        matched = set()
+        for mid, quad in items:
+            near = [(i, quad_dist(quad, g["corners"])) for i, g in enumerate(gb)
+                    if g["marker_id"] == mid]
+            free = [(i, d) for i, d in near if d <= tol and i not in matched]
+            if free:
+                matched.add(min(free, key=lambda t: t[1])[0])
+            else:
+                extra += 1
+        hit += len(matched)
+    n_img = max(len(preds), 1)
+    return {"n_gt": n_gt, "hit": hit / max(n_gt, 1),
+            "extra_per_img": extra / n_img}
+
+
+def _load(set_name):
+    dets = json.loads((ROOT / "assets/dets" / f"{set_name}.json")
+                      .read_text(encoding="utf-8"))
+    gt = json.loads((ROOT / "assets/gt" / f"{set_name}.json")
+                    .read_text(encoding="utf-8"))
+    return dets, gt
+
+
+def _cpp_env():
+    """Child env with the OpenCV runtime on PATH; both DLL-linked tools need it."""
+    env = os.environ.copy()
+    env["PATH"] = str(OPENCV_BIN) + os.pathsep + env.get("PATH", "")
+    return env
+
+
+def _read_decoded(pred_tsv, key_of):
+    """decode_bench rows -> ``{image key: [(marker_id, quad)]}``."""
+    decoded = {}
+    for line in Path(pred_tsv).read_text(encoding="utf-8").splitlines():
+        p = line.split("\t")
+        if len(p) < 8:
+            continue
+        key = key_of.get(p[0])
+        if key is None:
+            continue
+        decoded.setdefault(key, []).append(
+            (int(p[1]), np.array([[float(v) for v in pt.split()]
+                                  for pt in p[4:8]], np.float32)))
+    return decoded
+
+
+def _read_times(time_tsv):
+    """One ``image \\t ms`` line per processed image -> ``{image: ms}``."""
+    out = {}
+    path = Path(time_tsv)
+    if not path.exists():
+        return out
+    for line in path.read_text(encoding="utf-8").splitlines():
+        p = line.split("\t")
+        if len(p) >= 2:
+            out[p[0]] = float(p[1])
+    return out
+
+
+def run_set(set_name, onnx, out_dir, backend="python", tolerance=10.0,
+            score_thr=0.2, mass_min=1.0, mass_max=80.0, input_size=64,
+            norm="minmax"):
+    """Evaluate one frozen set; write ``results.json`` and return its metrics."""
+    import cv2
+    dets, gt = _load(set_name)
+    root = dataset_root(set_name)
+    out = Path(out_dir)
+    out.mkdir(parents=True, exist_ok=True)
+    preds, det_ms, corner_ms = {}, {}, {}
+    corners_tsv = out / "corners.tsv"
+
+    dets_tsv = out / "dets.tsv"
+    with open(dets_tsv, "w", encoding="utf-8") as f:
+        for rec in dets:
+            path = str(root / rec["image"])
+            for b in rec["boxes"]:
+                f.write(f"{path}\t{rec['det_ms']}\t{b[0]} {b[1]} {b[2]} {b[3]}\n")
+
+    if backend == "python":
+        runner = CornerRunner(onnx, input_size=input_size, norm=norm)
+        for rec in dets:
+            path = str(root / rec["image"])
+            img = cv2.imread(path)
+            if img is None:
+                continue
+            quads, ms = runner.run(img, [b[:4] for b in rec["boxes"]],
+                                   score_thr=score_thr,
+                                   mass_range=(mass_min, mass_max))
+            det_ms[path] = rec["det_ms"]
+            corner_ms[path] = ms
+            # Quads only: the python backend reports no ids, so ``preds`` here
+            # feeds the valid-crop rate and the shared decoder writes corners.tsv.
+            preds.setdefault(path, [])
+            for q in quads:
+                preds[path].append(q)
+        with open(corners_tsv, "w", encoding="utf-8") as f:
+            for path, quads in preds.items():
+                for q in quads:
+                    f.write(f"{path}\t{det_ms[path]}\t{corner_ms[path]}")
+                    for x, y in q:
+                        f.write(f"\t{x} {y}")
+                    f.write("\n")
+    else:
+        exe = ROOT / "cpp/build/Release/cr64_probe.exe"
+        probe_time = out / "corner_time.tsv"
+        subprocess.run([str(exe), "--in", str(dets_tsv), "--out",
+                        str(corners_tsv), "--onnx", str(onnx),
+                        "--crop", str(input_size),
+                        "--score-thr", str(score_thr),
+                        "--mass-min", str(mass_min),
+                        "--mass-max", str(mass_max),
+                        "--time", str(probe_time)], check=True, env=_cpp_env())
+        for line in corners_tsv.read_text(encoding="utf-8").splitlines():
+            p = line.split("\t")
+            if len(p) < 7:
+                continue
+            q = np.array([[float(v) for v in pt.split()] for pt in p[3:7]],
+                         np.float32)
+            preds.setdefault(p[0], []).append(q)
+        for rec in dets:
+            det_ms[str(root / rec["image"])] = rec["det_ms"]
+        corner_ms = _read_times(probe_time)
+
+    pred_tsv = out / "pred.tsv"
+    time_tsv = out / "decode_time.tsv"
+    subprocess.run([str(ROOT / "cpp/build/Release/decode_bench.exe"),
+                    "--in", str(corners_tsv), "--pred", str(pred_tsv),
+                    "--time", str(time_tsv), "--onnx",
+                    str(ROOT / "assets/decoder/md64_dict.onnx"),
+                    "--hthr", "0.15"], check=True, env=_cpp_env())
+    key_of = {str(root / k): k for k in gt}
+    decoded = _read_decoded(pred_tsv, key_of)
+
+    m = score(decoded, gt, tolerance)
+    dec_map = _read_times(time_tsv)
+    times = list(dec_map.values())
+    keys = list(corner_ms)
+    m.update({
+        "n_gt_all": sum(len(v) for v in gt.values()),
+        "n_img": len(dets),
+        "corner_valid_rate": sum(1 for qs in preds.values() if qs) / max(len(dets), 1),
+        "det_ms": statistics.median(det_ms.values()) if det_ms else 0,
+        "corner_ms": statistics.median(corner_ms.values()) if corner_ms else 0,
+        "dec_ms": statistics.median(times) if times else 0,
+        "total_ms": statistics.median(
+            [det_ms.get(k, 0) + corner_ms.get(k, 0) + dec_map.get(k, 0)
+             for k in keys]) if keys else 0,
+        "set": set_name, "backend": backend,
+    })
+    (out / "results.json").write_text(json.dumps(m, indent=2), encoding="utf-8")
+    return m
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--set", required=True, choices=["fa", "gplus_ho", "liu4k"])
+    ap.add_argument("--onnx", required=True)
+    ap.add_argument("--backend", default="python", choices=["python", "cpp"])
+    ap.add_argument("--out", required=True)
+    ap.add_argument("--tol", type=float, default=10.0)
+    ap.add_argument("--score-thr", type=float, default=0.2)
+    ap.add_argument("--mass-min", type=float, default=1.0)
+    ap.add_argument("--mass-max", type=float, default=80.0)
+    ap.add_argument("--input-size", type=int, default=64)
+    ap.add_argument("--norm", default="minmax", choices=["minmax", "255"])
+    args = ap.parse_args()
+    m = run_set(args.set, args.onnx, args.out, args.backend, args.tol,
+                args.score_thr, args.mass_min, args.mass_max, args.input_size,
+                args.norm)
+    print(json.dumps(m, indent=2))
+
+
+if __name__ == "__main__":
+    main()

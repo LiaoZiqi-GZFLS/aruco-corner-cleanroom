@@ -15,7 +15,11 @@ calibrated score narrows it from 10.8 to 6.8 pt (E9b) while raising the GT-exact
 from .867 to .908, but the level it uses was calibrated on these sets. The other candidate fixes (E1.5 top-4, E8 multi-scale) and the width-0.5 speed
 tier (E7) are negative; the 96 px input A/B (E2) is negative too - 1.0 pt of FA and 2.2 pt
 of Liu4K hit lost for 2.1-2.4x corner cost, so 64 px stays. E9's a-priori gate was negative
-at 3.0 and was adopted at 0.5 in E9b.
+at 3.0 and was adopted at 0.5 in E9b. The fixed-scale sweep (E10) and both width tiers
+re-checked under the adopted rule (E11 for width 0.5, E12 for width 0.4) are negative as well:
+0.5 loses 0.8 pt of FA hit, and 0.4 loses 2.0 pt of FA *and* runs 1.5x slower than 0.5 on
+`cv::dnn` (its 26-channel convs are the slow point of the width lever), so width 1.0 remains
+the only model and no speed tier exists at any measured width.
 The acceptance table lives in `README.md`; each experiment below is self-contained with its
 own gate, attribution and commands. The spec's E3-E6 rounds were not run; the last section
 states why, and that the score/mass gates were never calibrated.
@@ -1070,6 +1074,291 @@ for S in fa gplus_ho liu4k; do
       --backend cpp --out runs/cpp_96/$S
 done
 ```
+
+## E10: quad-scale sweep under the logp-0.5 decoder (2026-12-09)
+
+E8 rejected the five-scale `best`/`vote` consensus at 5.3x decode cost, but it searched a
+grid *and* folded the candidates. E10 asks the narrower question: with the decoder rule
+changed to `logp` 0.5, does one fixed per-quad scale other than 1.00 help? The arms are
+one-element `--decoder-scales s` lists with the default `--decoder-consensus best` - a
+one-element list *is* the plain single-scale decode (`consensusBest` over one candidate
+returns it, and `s == 1.0` takes the unscaled path), so no `single` mode was added and the
+defaults are untouched. The 1.00 arm's `pred.tsv` is byte-identical to the frozen E9b
+baseline, i.e. the control is the shipped configuration.
+
+Gate: adopt a non-1.00 scale only if E1 FA reaches .90 or gains +.02 over 1.00, with no
+set losing more than .005 hit and the same-assets reference not gaining disproportionately
+under the same scale.
+
+Frozen corners of all three arms (`runs/e1`, `runs/ref_deep`, `runs/oracle`), top-3,
+single-scale `best`, logp 0.5, hit@10 px / extra per image:
+
+| set | arm | 0.98 | 1.00 (control) | 1.01 | 1.02 | 1.04 |
+|---|---|---:|---:|---:|---:|---:|
+| fa | E1 | .844 / 0.27 | **.862 / 0.19** | .856 / 0.23 | .852 / 0.24 | .836 / 0.25 |
+| fa | ref | .924 / 0.14 | **.930 / 0.15** | .926 / 0.18 | .924 / 0.20 | .918 / 0.23 |
+| fa | GT oracle | .894 / 0.12 | .908 / 0.08 | .910 / 0.06 | .912 / 0.07 | .914 / 0.12 |
+| gplus_ho | E1 | 1.000 / 1.00 | 1.000 / 1.00 | 1.000 / 1.00 | 1.000 / 1.00 | 1.000 / 1.00 |
+| gplus_ho | ref | 1.000 / 0.99 | 1.000 / 0.99 | 1.000 / 0.99 | 1.000 / 0.99 | 1.000 / 0.98 |
+| gplus_ho | GT oracle | 1.000 / 0.00 | 1.000 / 0.00 | 1.000 / 0.00 | 1.000 / 0.00 | 1.000 / 0.00 |
+| liu4k | E1 | .900 / 0.53 | .905 / 0.54 | **.911 / 0.53** | .908 / 0.61 | .907 / 0.70 |
+| liu4k | ref | .884 / 1.00 | .885 / 0.90 | .884 / 0.89 | .884 / 0.90 | .887 / 1.05 |
+| liu4k | GT oracle | .946 / 0.12 | .953 / 0.14 | .955 / 0.10 | .954 / 0.12 | .957 / 0.12 |
+
+Counts: FA E1 422/27, **431/19**, 428/23, 426/24, 419/25 (`n_gt` 500, 501 at 1.04); FA ref
+463/14, **466/15**, 464/18, 463/20, 460/23; Liu4K E1 855/53, **860/54**, 865/53, 863/61,
+862/70 (`n_gt` 950); Liu4K ref 840/100, **841/90**, 840/89, 840/90, 843/105; G+HO E1
+200/100 at every scale, ref 200/99 at 0.98-1.02 and 200/98 at 1.04 (`n_img` 100).
+
+Why the direction is set-dependent - mean multiplicative quad scale (sqrt of the polygon
+area ratio) of the best-matching predicted quad against its GT quad, same frozen corners:
+
+| set | arm | n | mean scale | median | sd | mean radial px (out+) | mean corner dist px |
+|---|---|---:|---:|---:|---:|---:|---:|
+| fa | E1 | 493 | 1.0023 | 1.0018 | .0080 | -0.003 | 0.381 |
+| fa | ref | 495 | 0.9978 | 0.9970 | .0190 | -0.123 | 1.049 |
+| liu4k | E1 | 908 | 0.9929 | 0.9939 | .0107 | -1.011 | 1.963 |
+| liu4k | ref | 886 | 0.9868 | 0.9868 | .0177 | -1.508 | 3.511 |
+
+The E1 quads are already GT-sized on FA (+0.2 %) and ~0.7 % undersized on Liu4K, which is
+exactly the measured response: FA falls monotonically for every scale != 1.00 (-0.6, -0.6,
+-2.6 pt) while Liu4K peaks at 1.01 (+0.6 pt). The reference has the same sign (it is 0.2-1.3 %
+undersized) and is also flat-to-worse above 1.00 on FA, so the sweep is reading each corner
+stage's residual radial bias, not a decoder constant. The GT-oracle row is the decoder's own
+scale response with exact corners: monotone but small (FA .908 -> .914, Liu4K .953 -> .957 at
+1.04) and paid for in extras (FA 0.08 -> 0.12), so it does not transfer to real corners.
+
+Decision: **negative, keep scale 1.00.** FA, the only set with headroom, peaks at the control
+(.862 at 1.00; best non-control .856 at 1.01), so the accuracy clause fails. Liu4K 1.01 gains
+5 hits (.905 -> .911) but FA loses 3 hits (over the .005 no-loss bound) and extras rise from
+1.02 on; the reference gains nothing under any scale. The 1.00 default was not chosen by this
+sweep - it is the pre-existing geometry and the argmax of the fixed grid - so no eval-set
+tuning was applied, and all five points x three sets x three arms are reported, including the
+losing ones. Should a scale prior ever be wanted, the radial evidence says it would have to be
+per-corner-stage (E1 FA ~1.000, E1 Liu4K ~0.993) and sourced from that stage's own
+calibration, not a single global decoder constant.
+
+Commands (single-scale arms on frozen corners; 30 primary + 15 oracle runs):
+
+```
+PY=../opt_Aruco/.venv/Scripts/python.exe
+for S in fa gplus_ho liu4k; do
+  for K in 0.98 1.00 1.01 1.02 1.04; do
+    $PY -m cr64.evaluate --set $S --corners-tsv runs/e1/$S/corners.tsv \
+        --decoder-topk 3 --decoder-scales $K --out runs/e10/${S}_s$K
+    $PY -m cr64.evaluate --set $S --corners-tsv runs/ref_deep/$S/corners.tsv \
+        --decoder-topk 3 --decoder-scales $K --out runs/e10_ref/${S}_s$K
+    $PY -m cr64.evaluate --set $S --corners-tsv runs/oracle/$S.tsv \
+        --decoder-topk 3 --decoder-scales $K --out runs/e10_oracle/${S}_s$K
+  done
+done
+```
+
+## E11: width 0.5 re-evaluated under the logp-0.5 decoder (2026-12-09)
+
+E7 rejected the width-0.5 net as a speed tier under the historical `hamming` decode. E11
+re-scores the same exported net (`weights/cr64_64_w05.onnx`, 295,680 B, 72,692 initializer
+elements, re-verified against `runs/cr64_w05/best.pth` at torch-vs-ORT max abs 3.8e-06
+heatmap / 1.1e-06 offsets) under the adopted decoder, with no retraining and no decoder
+change, to settle whether the rule switch changes the tier verdict. Both backends plus a
+same-session E1 control; the control reproduces the frozen E9b release numbers exactly
+(.862 / 0.19, 1.000 / 1.00, .905 / .55).
+
+| set | arm | hit | n_gt | extra/img | rows | n_img |
+|---|---|---:|---:|---:|---:|---:|
+| fa | E1-logp (control) | **.862** (431) | 500 | 0.19 | 450 | 98 |
+| fa | w05 python | .854 (427) | 500 | 0.19 | 446 | 98 |
+| fa | w05 cpp | .854 (427) | 500 | 0.19 | 446 | 98 |
+| gplus_ho | E1-logp | 1.000 (200) | 200 | 1.00 | 300 | 100 |
+| gplus_ho | w05 python / cpp | 1.000 (200) | 200 | 1.00 | 300 | 100 |
+| liu4k | E1-logp (control) | .905 (860) | 950 | 0.55 | 915 | 100 |
+| liu4k | w05 python | **.909** (864) | 950 | 0.59 | 923 | 100 |
+| liu4k | w05 cpp | **.909** (864) | 950 | 0.61 | 925 | 100 |
+
+Deltas against E1-logp: FA -0.008, G+HO 0.000, Liu4K +0.0042; extras 0.00 / 0.00 / +0.06
+(cpp) and +0.05 (python). The two backends agree on hit everywhere and differ by 2 decoded
+rows on Liu4K extras (more than E1's known one-row difference): `cv::dnn` and ORT corner
+coordinates differ in the last bits and two rows sit within a hair of the logp 0.5 gate.
+
+Re-scoring the same stored corners under `hamming` explains the E7-era ordering flip: under
+hamming w05 led FA by +1.0 pt (.8064 vs .7968) and Liu4K by +0.7 pt (.8768 vs .8695); the logp
+rule lifts E1 more than w05 (+6.5 vs +4.8 pt FA, +3.6 vs +3.3 pt Liu4K) because E1's quads are
+better placed, so neutralising the cross-size race converts into more correct 6x6 rows for
+E1. Row attribution agrees: FA w05 +5/-9 = -4 rows, Liu4K +14/-10 = +4, scattered across single
+images, with w05's shared-id quads 0.04 px (FA) / 0.13 px (Liu4K) worse than E1's - a decoder
+race resolving differently on near-equivalent quads, not a corner-placement regression.
+
+Latency (same probe/session, default 32 threads, no warmup; the contemporaneous E1 control
+is the load meter - the host was quasi-idle, 9-46 % instantaneous CPU, and the control reads
+1.5-3.8 % above the idle-host E1.7 values):
+
+| set | E1 control | w05 | ratio | w05 normalised | target | verdict |
+|---|---:|---:|---:|---:|---:|---|
+| fa | 3.87 | **2.23** | 0.58 | 2.15 | 2.7 | pass |
+| gplus_ho | 3.11 | **1.85** | 0.59 | 1.82 | 2.2 | pass |
+| liu4k | 9.59 | **5.84** | 0.61 | 5.75 | 5.3 | **over by 8 %** |
+
+The 7-rep interleaved battery agrees (w05 p50 2.48 / 1.94 / 5.99 ms, 0.59-0.61x E1). So the
+speed clause passes on FA and G+HO but Liu4K is still over target on a quasi-idle host, and
+the accuracy clause fails outright.
+
+Decision gate (E11's brief: adopt only if w05 >= E1-logp on FA and Liu4K, G+HO stays 1.000,
+C++ `corner_ms` <= E1 on all sets): **negative.** Speed passes, accuracy fails - FA .854
+against .862 is -0.8 pt, reproducing on both backends against the live control - so width 0.5
+is not adopted and the width-1.0 model stays the only model. The FA gap is 4 rows of 500 and
+inside binomial noise, so read it as "not measurably better and nominally worse where the gate
+is tightest", not as proof that a narrow net places corners worse.
+
+Commands (both backends plus the same-session control; timing battery interleaves the arms):
+
+```
+PY=../opt_Aruco/.venv/Scripts/python.exe
+for S in fa gplus_ho liu4k; do
+  $PY -m cr64.evaluate --set $S --onnx weights/cr64_64_w05.onnx --out runs/e11/$S
+  $PY -m cr64.evaluate --set $S --onnx weights/cr64_64_w05.onnx --backend cpp --out runs/e11_cpp/$S
+  $PY -m cr64.evaluate --set $S --onnx weights/cr64_64.onnx --out runs/e11_ctl/$S
+  $PY -m cr64.evaluate --set $S --onnx weights/cr64_64.onnx --backend cpp --out runs/e11_ctl_cpp/$S
+done
+# decoder-rule attribution on the stored corners of both arms
+$PY -m cr64.evaluate --set $S --corners-tsv runs/e11_cpp/$S/corners.tsv \
+    --decoder-score-mode hamming --out runs/e11_ham/w05_$S
+# timing battery: 7 interleaved repetitions per set
+cpp/build/Release/cr64_probe.exe --in runs/e11_ctl_cpp/$S/dets.tsv --out /tmp/c.tsv \
+    --onnx weights/cr64_64_w05.onnx --time /tmp/t.tsv
+```
+
+## E12: width-0.4 speed tier under logp-0.5 (2026-12-09)
+
+E11 left the width tier open in one direction: width 0.5 was 1.6-1.7x faster but still
+6-8 % over the Liu4K target (5.62-5.75 ms against 5.3). Width 0.4 is 37.2 MMAC per crop -
+0.64x of width 0.5 and 0.16x of E1 - so it is the last point on the width lever that could
+plausibly close Liu4K. This trains it from scratch with the E1 recipe unchanged, exports it,
+and measures both backends plus a same-session E1 control and the width-0.5 net. Decoder,
+loss, normalization, data and the 30-epoch/valid-only selection are unchanged.
+
+Recipe identical to E1/E7 (only `--width` differs):
+
+```
+PY=../opt_Aruco/.venv/Scripts/python.exe
+$PY -m cr64.train --train-cache cache/reg64/train --valid-cache cache/reg64/valid \
+    --input-size 64 --norm minmax --epochs 30 --batch-size 64 --lr 1e-3 --workers 4 \
+    --width 0.4 --out runs/cr64_w04
+$PY -m cr64.export_onnx --ckpt runs/cr64_w04/best.pth --out weights/cr64_64_w04.onnx \
+    --input-size 64 --width 0.4        # parity hm=2.86e-06 off=1.49e-06
+```
+
+Best epoch 26, valid median per-corner error 0.00822 normalized (0.53 px at 64 px) against
+E1's 0.00729 (0.47 px) and E7-w05's 0.00790 (0.51 px); epoch 30 is 0.008225, so the run had
+plateaued like the other two. Channels are (10, 19, 26, 26, 26, 26, 26, 26) against width-0.5's
+(12, 24, 32, 32, 32, 32, 32, 32) - 26 is `2 mod 8`, which matters for latency below.
+
+| variant | width | params | ONNX | MAC/crop | FLOP/crop |
+|---|---:|---:|---:|---:|---:|
+| E1 | 1.0 | 289,316 | 1,160,100 B | 227.6 MMAC | 455 MFLOP |
+| E7-w05 | 0.5 | 72,952 | 295,680 B | 57.9 MMAC | 116 MFLOP |
+| E12-w04 | 0.4 | 48,122 | 196,542 B | 37.2 MMAC | 74 MFLOP |
+
+Accuracy, both backends (hit@10 px / extra per image; `n_gt` 500 / 200 / 950, `n_img` 100).
+The two backends count identically on hit; Liu4K extras differ by one row (cpp 0.64, python
+0.63), the known backend difference:
+
+| set | arm | hit | n_gt hits | extra/img | delta hit | delta extra |
+|---|---|---:|---:|---:|---:|---:|
+| fa | E1-logp (control) | **.862** | 431 | 0.19 | - | - |
+| fa | w04 python / cpp | .842 | 421 | 0.26 | **-0.020** | +0.06 |
+| gplus_ho | E1-logp | 1.000 | 200 | 1.00 | - | - |
+| gplus_ho | w04 python / cpp | 1.000 | 200 | 1.00 | 0.000 | 0.00 |
+| liu4k | E1-logp (control) | **.905** | 860 | 0.55 | - | - |
+| liu4k | w04 python | .893 | 848 | 0.63 | **-0.013** | +0.08 |
+| liu4k | w04 cpp | .893 | 848 | 0.64 | **-0.013** | +0.09 |
+
+The same-session control reproduces the frozen release numbers (.862 / 0.19, 1.000 / 1.00,
+.905 / 0.55), so this is an A/B against a live control. Attribution on the stored rows:
+FA has 442 of 502 GT markers with a decoded quad within 10 px against the control's 445 (3
+fewer quads, 10 fewer hits), and Liu4K 867/950 against 871/950 (4 fewer quads, 12 fewer
+hits); the corner stage emits 1,193 Liu4K quads against 1,215 and 517 FA quads on both. The
+decoded size mix drifts toward small sizes - FA 4x4/5x5 rows 3/0 -> 4/4 and Liu4K 10/6 ->
+12/11 - the cross-size race winning a few more rows because the 6x6 evidence is weaker, not
+because the quads moved. So the loss is ~2/3 decode-side and ~1/3 stage-side.
+
+Latency: 7-rep interleaved battery, the three models rotating within each repetition so load
+drift hits all three (probe only, `--warmup 1`, default 32 threads, host bracketed at
+LoadPercentage 11 % before and 7 % after - essentially idle). Cell = median over the 7
+repetitions of each repetition's per-image p50:
+
+| set | E1 | w05 | **w04** | w04/E1 | w05/E1 | target | w04 verdict |
+|---|---:|---:|---:|---:|---:|---:|---|
+| fa | 4.164 | 2.492 | **3.957** | 0.95 | 0.60 | 2.7 | **fail by 47 %** |
+| gplus_ho | 3.145 | 1.970 | **2.802** | 0.89 | 0.63 | 2.2 | **fail by 27 %** |
+| liu4k | 10.180 | 6.228 | **8.964** | 0.88 | 0.61 | 5.3 | **fail by 69 %** |
+
+Single-sample cells from the evaluator runs agree (w04 3.53 / 2.77 / 8.57 against the
+same-session control 3.79 / 3.24 / 9.71), and the Python/ORT arm gains only 8-9 %
+(12.44 / 9.86 / 36.25 against 13.58 / 10.11 / 39.98), so neither engine inherits the MAC cut.
+
+The anomaly is the headline: **width 0.4 is slower than width 0.5** in `cv::dnn`, by 1.6x,
+despite 36 % fewer MACs. It is not the trained weights: a shapes-only sweep on the same dets
+(untrained weights, 5 interleaved reps per width, FA p50) puts width 0.25 (16 ch) at 2.49 ms,
+0.375 (24 ch) at 3.42, 0.4 (26 ch) at 4.41 and 0.5 (32 ch) at 3.06 - the 26-channel net costs
+44 % more than the 32-channel one and 29 % more than the 24-channel one, so the cost is
+channel-count-specific kernel/blocking selection inside `cv::dnn`, not arithmetic (a 3-rep
+single sweep put width 0.45, 29 channels, at 4.45 ms, the same bad region). The shapes-only
+probe is ~20 % above the trained nets at the same shapes (trained 0.5 reads 2.35-2.49, its
+random twin 3.06), so only the ordering inside that sweep is claimed, not its absolute
+levels. The E7 conclusion therefore hardens: the width lever is not monotone in latency on
+this engine, and 0.4 does not buy the Liu4K target that 0.5 missed.
+
+Decision gate (brief): adopt w04 as a named speed tier only if C++ `corner_ms` is
+<= 2.7 / 2.2 / 5.3 ms and no set loses more than .02 hit against E1-logp (extras not worse by
+> .5). **Negative: not adopted.**
+
+- Latency fails all three cells in both readings - 47 / 27 / 69 % over target on the battery,
+  and Liu4K 8.57-8.96 ms is *worse* than width 0.5's 5.84-6.23. The speed clause is the
+  deciding number and there is no reading of it that passes.
+- Accuracy loses FA by exactly .020 (10 of 500 rows) - at the boundary of the .02 clause - and
+  Liu4K by .013, with extras up .06 / .09 (< .5). So the accuracy clause is met only in the
+  literal sense, at its limit, on the set where the release is already tightest.
+- Nothing was tuned to the eval sets: the width, recipe, selection and decoder are the
+  brief's, and all cells are reported including the losing ones.
+- Width 1.0 stays the only model; `weights/cr64_64_w04.onnx` is a negative and stays local
+  (gitignored like the width-0.5 export). The two-tier delivery the speed requirement wanted
+  does not exist at any measured width: 0.5 misses Liu4K by 6-8 %, 0.4 by 69 %.
+
+Commands (both backends, control, battery):
+
+```
+PY=../opt_Aruco/.venv/Scripts/python.exe
+for S in fa gplus_ho liu4k; do
+  $PY -m cr64.evaluate --set $S --onnx weights/cr64_64_w04.onnx --out runs/e12/$S
+  $PY -m cr64.evaluate --set $S --onnx weights/cr64_64_w04.onnx --backend cpp --out runs/e12_cpp/$S
+  $PY -m cr64.evaluate --set $S --onnx weights/cr64_64.onnx --out runs/e12_ctl/$S
+  $PY -m cr64.evaluate --set $S --onnx weights/cr64_64.onnx --backend cpp --out runs/e12_ctl_cpp/$S
+  # timing battery: 7 interleaved reps, three models in rotation
+  for R in 1 2 3 4 5 6 7; do
+    for M in e1 w05 w04; do
+      cpp/build/Release/cr64_probe.exe --in runs/e12_ctl_cpp/$S/dets.tsv \
+        --out runs/e12_tmp/c_${S}_${M}_$R.tsv --time runs/e12_tmp/t_${S}_${M}_$R.tsv \
+        --onnx weights/cr64_64_${M}.onnx --warmup 1   # e1 -> cr64_64.onnx, w05/w04 variants
+    done
+  done
+done
+```
+
+Concerns, stated rather than smoothed:
+
+- The FA loss lands exactly on the .02 boundary. With 500 GT rows one row is .002, so .020 is
+  10 rows and the clause would flip at 9 or 11 - the number is not a comfortable pass and it
+  should not be quoted as one.
+- The shapes-only channel sweep is a mechanism hint, not a latency claim: untrained weights,
+  one set, one host, and a consistent ~20 % offset from the trained nets at the same shapes.
+  What it rules out is "the trained w04 weights are the problem"; what it does not rule out is
+  an OpenCV version where the 26-channel path is fixed, which would reopen the tier.
+- The smaller net also loses corner-stage quads (Liu4K 1,193 against 1,215), so part of the
+  accuracy cost is not decode. Any future narrow tier should report stage rows, not only hit.
+- E7's "a cheaper net, not a narrower one, is needed" now has a number: the width lever is
+  non-monotone between 24 and 32 channels on this engine, and 16 channels (0.25) is the fast
+  point in the sweep - but at 0.25 the width costs corner quality that was not measured here,
+  so no tier is claimed there either.
 
 ## Not run: spec rounds E3-E6 and the gate calibration (2026-12-08)
 

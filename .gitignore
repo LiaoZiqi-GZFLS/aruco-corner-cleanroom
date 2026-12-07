@@ -8,3 +8,5 @@ cpp/build/
 configs/datasets.yaml
 # E7 width-0.5 variant: negative result, kept local and not published
 weights/cr64_64_w05.onnx
+# E12 width-0.4 variant: negative result, kept local and not published
+weights/cr64_64_w04.onnx

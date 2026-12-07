@@ -80,8 +80,9 @@ by one decoded row, 0.55 vs 0.54).
 - The speed gap is compute-bound, not overhead-bound: 84-87% of C++ `corner_ms` is the
   single batched `cv::dnn` forward (86% of the pre+forward+decode split), and every
   thread/winograd/batching knob was measured - none closes it (E1.7). A width-0.5 net cuts
-  the arithmetic 3.9x but still misses the Liu4K target under every reading (E7), so it did
-  not qualify as a speed tier.
+  the arithmetic 3.9x but still misses the Liu4K target under every reading (E7, E11), and a
+  width-0.4 net is 1.6x *slower* than width 0.5 on `cv::dnn` - its 26-channel convs cost more
+  than either 24 or 32 channels (E12) - so no measured width is a speed tier.
 
 ## Not accepted: what is missing
 
@@ -94,7 +95,8 @@ of the cross-size race more often is still unexplained (E1.6). The adopted thres
 tuned on these evaluation sets (that is the one number here that is not a held-out result),
 so .862 should be read as an upper bound until a level can be derived without them.
 Speed needs a cheaper net or quantization - the measured width-0.5 variant is not enough on
-Liu4K.
+Liu4K, and the narrower 0.4 variant is slower still on `cv::dnn` (E12), so the width lever is
+closed on this engine.
 
 ## Negative results
 
@@ -105,9 +107,12 @@ Liu4K.
 | E7 | `Cr64Net(width=0.5)`, 57.9 MMAC | accuracy holds/improves, Liu4K corner_ms still over target; rejected as a speed tier (variant weights not published) |
 | E8 | 5-scale quad sweep, `best` / `vote` consensus | FA .797 -> .813 / .805, gap narrowed by 2.0 pt at 5.3x decode cost; rejected |
 | E9 | codebook-calibrated `logp` score (`p < 1e-3` gate) | extras .99 -> .00 (FA) and 3.28 -> .07 (Liu4K), every re-ranked row correct, but FA hit .797 -> .778 and Liu4K .869 -> .864 (reference scored too); rejected at that level, adopted at 0.5 in E9b |
+| E10 | single fixed quad scale 0.98 / 1.01 / 1.02 / 1.04, frozen corners | FA max is the 1.00 control (.862); 1.01 buys Liu4K +0.6 pt but costs FA -0.6 pt and extras rise; scale 1.00 kept |
+| E11 | width-0.5 net re-scored under the adopted logp-0.5 rule | accuracy relative to E1 does not survive the rule switch (FA .854 vs .862, Liu4K .909 vs .905); speed 1.6-1.7x but Liu4K 5.75 ms still over 5.3 ms; width 0.5 not adopted |
+| E12 | width-0.4 net (37.2 MMAC), full retrain under logp-0.5 | FA .862 -> .842, Liu4K .905 -> .893, extras up; C++ corner_ms 3.96 / 2.80 / 8.96 against 2.7 / 2.2 / 5.3 - 1.6x *slower* than width 0.5 because its 26-channel convs hit a bad kernel path in `cv::dnn`; rejected (weights not published) |
 
 Details, row-level attribution and commands are in `docs/experiments.md` (E1, E1.5, E1.6,
-E1.7, E2, E7, E8, E9, E9b).
+E1.7, E2, E7, E8, E9, E9b, E10, E11, E12).
 
 ## Reproduce
 

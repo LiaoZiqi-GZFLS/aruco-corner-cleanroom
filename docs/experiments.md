@@ -52,21 +52,100 @@ Attribution (measured, not selected on):
   312/313 Liu4K wrong-id rows decode at size 4 or 5, with 1-3 bit errors at those sizes
   (scores 1/16-2/16 at 4x4, 2/25-3/25 at 5x5), i.e. a near-match against a code of another
   size. MIP_36h12 has a minimum Hamming distance of 12, so a 1-2 bit alias within that
-  dictionary is impossible. The mechanism is in `cpp/decode_bench.cpp:160-176`: the md64
-  size head is sorted over the four sizes (4/5/6/7) but only the top three are searched,
-  so when 6x6 is ranked fourth the correct `DICT_ARUCO_MIP_36H12` codebook is never tested
-  and a 4x4/5x5 code wins at 1-2 bits. The lever is size selection (search all four
-  sizes, or fall back when the winner is a 1-2 bit match in a size no GT marker uses),
-  not dictionary reconciliation or a reference-config difference.
+  dictionary is impossible. The mechanism is the cross-size score in
+  `cpp/decode_bench.cpp:168-178`: `hamming / s^2` is minimised over the searched sizes
+  with no per-size calibration, and the 4x4 codebook is dense — 5600 rotated codes cover
+  ~77% of the 2^16 bit patterns within 1 bit and effectively all of them within 2 bits —
+  so a wrong 4x4 code at 1 bit (0.0625) beats the correct 6x6 code whenever the 6x6
+  sampling is 3-4 bits off (0.083-0.111), while the 6600-code 6x6 codebook has no such
+  floor on 2^36 patterns. Truncating the size-head search to three (E1.5 below) turns out
+  to *mask* this rather than cause it: widening the search to all four sizes loses
+  correct 6x6 ids to 4x4 near-matches. The lever is per-size calibration of the score,
+  not search width, dictionary reconciliation or a reference-config difference.
 - GT-quad oracle: decoding the GT corners themselves with the shared `md64_dict.onnx`
-  (`--hthr 0.15`) caps hit at 0.867 / 1.000 / 0.925 with extra 0.60 / 0.00 / 0.63. That
-  oracle runs the same top-3 size head, so 0.867 is a size-head ceiling, not evidence
-  that the 0.904 reference is unreproducible. The oracle gap (0.797 vs 0.867 FA, 0.869 vs
-  0.925 Liu4K) is also a joint corner + decode + detection ceiling, since GT quads
-  replace the detection boxes as well as the corner stage; it is not corner-side headroom
-  alone.
+  (`--hthr 0.15`, `tools/gt_oracle_tsv.py`) caps hit at 0.867 / 1.000 / 0.925 with extra
+  0.60 / 0.00 / 0.63. Of FA's 60 oracle extras 47 decode at 4x4 and 13 at 5x5 (7 more GT
+  markers yield no row), so that cap is the same cross-size score defect rather than corner
+  placement, and searching all four sizes lowers it to 0.819 instead of raising it (E1.5).
+  The oracle gap (0.797 vs 0.867 FA, 0.869 vs 0.925 Liu4K) is also a joint corner + decode
+  + detection ceiling, since GT quads replace the detection boxes as well as the corner
+  stage; it is not corner-side headroom alone.
 - Latency: the reference is a Python/TF corner stage; these python numbers are ORT CPU
   per image (21.4 / 12.8 / 50.3 ms). A spot check of the same ONNX through `cv::dnn`
   (`--backend cpp`, gplus_ho) gives identical counting (hit 1.000, extra 1.00) at
   corner_ms 3.3 ms, so the Python gap is ORT overhead rather than model cost; the C++
   path is measured for real in T12.
+
+## E1.5: decoder search width, top-3 vs top-4 (2026-12-07)
+
+Hypothesis under test: `cpp/decode_bench.cpp` sorts the four size-head logits (4/5/6/7)
+but searched only the top three, so a 6x6 marker whose size head ranks 6x6 fourth could
+never reach the `DICT_ARUCO_MIP_36h12` codebook and a 4x4/5x5 near-match won instead.
+Widening the search to all four sizes (`--topk 4`) was expected to turn wrong ids into
+hits. Only the decoder width changes: `weights/cr64_64.onnx` is unchanged (no corner
+retraining) and both arms run on the frozen assets, top-3 and top-4 reported side by side.
+
+| set | E1 hit top-3 | E1 hit top-4 | E1 extra top-3 | E1 extra top-4 | oracle hit top-3 | oracle hit top-4 | oracle extra top-3 | oracle extra top-4 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| fa | 0.797 | 0.743 | 0.99 | 1.44 | 0.867 | 0.819 | 0.60 | 0.91 |
+| gplus_ho | 1.000 | 1.000 | 1.00 | 1.00 | 1.000 | 1.000 | 0.00 | 0.00 |
+| liu4k | 0.869 | 0.842 | 3.28 | 4.15 | 0.925 | 0.900 | 0.63 | 0.95 |
+
+Reference: .904 / 1.000 / .835. Decision gate: adopt top-4 only if it improves E1 on at
+least two sets without losing another *and* raises the FA oracle toward/above .904.
+Top-4 improves nothing: FA -0.054, Liu4K -0.027, G+HO flat, extras up everywhere, and the
+FA oracle falls from .867 to .819. **Top-3 is kept**; the hypothesis is refuted.
+
+Why it loses (measured, not selected on). The two arms share the corner quads exactly
+(517 / 300 / 1215 rows, columns `image` and the four `x y` pairs identical when E1 is
+re-run with `--topk 4`), so every difference is decoder-only. Decoded-size counts per arm
+(rows = `hit`/`extra`, from `pred.tsv` joined with the GT by the same `quad_dist`
+matching):
+
+| set | arm | 4x4 | 5x5 | 6x6 | 7x7 |
+|---|---|---:|---:|---:|---:|
+| fa | E1 top-3 | 73 extra | 24 extra | 400 hit / 2 extra | - |
+| fa | E1 top-4 | 135 extra | 9 extra | 373 hit | - |
+| liu4k | E1 top-3 | 299 extra | 20 extra | 826 hit / 9 extra | - |
+| liu4k | E1 top-4 | 399 extra | 7 extra | 800 hit / 9 extra | - |
+
+G+HO is identical in both arms (100 rows at each of 5x5 / 6x6 / 7x7, every one an extra by
+the unannotated-third-marker floor of E1), so no size is displaced there.
+
+Every changed row flipped 6x6 -> 4x4: FA 27 hits and Liu4K 26 hits became extra 4x4 rows,
+and zero wrong ids became hits. In the GT oracle the same flips are 6x6 -> 4x4 only, e.g.
+FA rows that scored 0.083 / 0.111 / 0.139 at 6x6 (3-5 of 36 bits) lose to a 4x4 code at
+1 bit (0.0625), at 2 bits (0.125) or at an exact 0.0. The size head is therefore *not* the
+failure mode: in every changed row it had already ranked the correct 6x6 inside the
+searched top-3 and 6x6 won; the fourth-ranked 4x4 is the one that displaces it. The
+cross-size score `hamming / s^2` is not comparable across sizes because 5600 rotated 4x4
+codes cover ~77% of the 2^16 bit patterns within 1 bit (all within 2 bits), while 6600 6x6
+codes sit on 2^36 patterns with essentially no 2-bit neighbourhood. Top-4 exposes every
+marker to that 4x4 floor.
+
+The FA oracle cap is thus not a search-width artefact. With perfect corners the decoder
+still misses 67 of 502 FA markers (the 0.867 cap), and the 60 extra rows among them all
+decode at 4x4 (47) or 5x5 (13), so the 0.904 reference is unreachable by corner work and
+by search width alike; a per-size calibrated score (or a size prior) is the remaining
+decoder lead, and it was not tuned here because the same assets would be both tuned and
+reported.
+
+Decode cost of the wider search, measured on the identical `runs/e1/*/corners.tsv`:
+median 3.44 -> 3.61 ms (FA, +5%) and 9.06 -> 10.16 ms (Liu4K, +12%), i.e. the extra
+codebook scan, not a free option even if it had helped.
+
+Commands (assets, model and `configs/datasets.yaml` unchanged):
+
+```
+cmake --build cpp/build --config Release --target decode_bench
+python -m cr64.evaluate --set S --onnx weights/cr64_64.onnx --backend python \
+    --out runs/e1_topk4/S --decoder-topk 4
+python tools/gt_oracle_tsv.py --set S --out runs/oracle/S.tsv
+python -m cr64.evaluate --set S --out runs/oracle_topk3/S --corners-tsv runs/oracle/S.tsv
+python -m cr64.evaluate --set S --out runs/oracle_topk4/S --corners-tsv runs/oracle/S.tsv \
+    --decoder-topk 4
+```
+
+`--topk 3` reproduces `runs/e1/*/pred.tsv` byte for byte, and the oracle tool reproduces
+the 0.867 / 1.000 / 0.925 oracle of E1 exactly, so both arms are measured through the same
+plumbing that produced E1.

@@ -139,10 +139,13 @@ struct Decode {
     float score = 1e9f;
 };
 
+// `topk` is how many of the four size-head logits are searched. 4 makes the
+// search exhaustive, so a size the head ranks last is still reachable; 3 is the
+// historical setting and leaves the fourth size untested.
 static Decode decode(const cv::Mat &gray, const Quad &quadIn,
                      cv::dnn::Net &net,
                      const std::map<int, std::vector<Code>> &codes,
-                     float hthr) {
+                     int topk, float hthr) {
     Decode ret;
     Quad q = orderQuad(quadIn);
     std::vector<cv::Point2f> src(q.begin(), q.end());
@@ -162,7 +165,7 @@ static Decode decode(const cv::Mat &gray, const Quad &quadIn,
         return sizeOut.at<float>(0, a) > sizeOut.at<float>(0, b);
     });
     float best = 1e9f;
-    for (int k = 0; k < 3; ++k) {
+    for (int k = 0; k < topk && k < int(SIZES.size()); ++k) {
         int s = SIZES[idx[k]];
         auto bits = sampleBits(g32, s);
         for (const auto &c : codes.at(s)) {
@@ -196,6 +199,7 @@ int main(int argc, char **argv) {
     std::string onnx = "work_dirs/multidict_decoder/md64_dict.onnx";
     float hthr = 0.15f;
     int limit = 0;
+    int topk = 3;
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
         if (a == "--in") inPath = argv[++i];
@@ -203,11 +207,18 @@ int main(int argc, char **argv) {
         else if (a == "--time") timePath = argv[++i];
         else if (a == "--onnx") onnx = argv[++i];
         else if (a == "--hthr") hthr = std::stof(argv[++i]);
+        else if (a == "--topk") topk = std::stoi(argv[++i]);
         else if (a == "--limit") limit = std::stoi(argv[++i]);
     }
     if (inPath.empty() || predPath.empty()) {
         std::cerr << "usage: decode_bench --in corners.tsv --pred preds.tsv "
-                     "[--time timing.tsv] [--onnx model.onnx]\n";
+                     "[--time timing.tsv] [--onnx model.onnx] [--hthr 0.15] "
+                     "[--topk 3] [--limit N]\n";
+        return 2;
+    }
+    if (topk < 1 || topk > int(SIZES.size())) {
+        std::cerr << "decode_bench: --topk must be 1.." << SIZES.size()
+                  << ", got " << topk << "\n";
         return 2;
     }
 
@@ -217,6 +228,7 @@ int main(int argc, char **argv) {
     std::map<int, std::vector<Code>> codes;
     for (int s : SIZES) codes[s] = buildCodes(s, dicts);
     for (int s : SIZES) std::cerr << "codes[" << s << "]=" << codes[s].size() << "\n";
+    std::cerr << "topk=" << topk << "\n";
 
     cv::dnn::Net net = cv::dnn::readNetFromONNX(onnx);
     net.setPreferableBackend(cv::dnn::DNN_BACKEND_OPENCV);
@@ -256,7 +268,7 @@ int main(int argc, char **argv) {
         if (img.empty()) continue;
         auto t0 = std::chrono::steady_clock::now();
         for (const auto &q : g.quads) {
-            Decode d = decode(img, q, net, codes, hthr);
+            Decode d = decode(img, q, net, codes, topk, hthr);
             if (!d.ok) continue;
             pred << g.image << '\t' << d.id << '\t' << d.size << '\t'
                  << d.score;

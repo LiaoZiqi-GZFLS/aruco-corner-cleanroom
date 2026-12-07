@@ -12,7 +12,10 @@ Two backends produce the corners: ``python`` (ORT via ``cr64.infer``) and
 ``cpp`` (``cpp/build/Release/cr64_probe.exe``, whose ``--time`` sidecar carries
 the per-image ``corner_ms``). Both then share one decoder,
 ``cpp/build/Release/decode_bench.exe`` with ``assets/decoder/md64_dict.onnx``,
-so decoded ids are comparable across backends.
+so decoded ids are comparable across backends. ``--corners-tsv`` replaces both
+corner backends with a pre-existing TSV (the GT-quad oracle in
+``tools/gt_oracle_tsv.py``, or any reference corner stage), keeping the same
+decoder and scoring; ``--decoder-topk`` is the decoder's size-head search width.
 """
 
 import argparse
@@ -141,77 +144,113 @@ def _read_times(time_tsv):
     return out
 
 
+def _read_corners(corners_path):
+    """corners.tsv -> ``({image: [quad]}, {image: det_ms}, {image: corner_ms})``.
+
+    Rows are ``image \\t det_ms \\t corner_ms \\t "x y" x4`` with resolved image
+    paths, the same layout ``cr64_probe`` writes and ``decode_bench`` reads, so a
+    pre-existing TSV (GT oracle, reference corner stage) can be scored through
+    the shared decoder without rerunning the corner model. Short rows are
+    skipped rather than raising, matching ``decode_bench``'s own tolerance.
+    """
+    preds, det_ms, corner_ms = {}, {}, {}
+    for line in Path(corners_path).read_text(encoding="utf-8").splitlines():
+        p = line.split("\t")
+        if len(p) < 7:
+            continue
+        quad = np.array([[float(v) for v in pt.split()] for pt in p[3:7]],
+                        np.float32)
+        preds.setdefault(p[0], []).append(quad)
+        det_ms[p[0]] = float(p[1])
+        corner_ms[p[0]] = float(p[2])
+    return preds, det_ms, corner_ms
+
+
 def run_set(set_name, onnx, out_dir, backend="python", tolerance=10.0,
             score_thr=0.2, mass_min=1.0, mass_max=80.0, input_size=64,
-            norm="minmax"):
-    """Evaluate one frozen set; write ``results.json`` and return its metrics."""
+            norm="minmax", decoder_topk=3, corners_tsv=None):
+    """Evaluate one frozen set; write ``results.json`` and return its metrics.
+
+    ``corners_tsv`` short-circuits the corner stage: the given TSV is decoded
+    and scored as-is, so the corner timing median is whatever that file says
+    (0 for the GT oracle). ``onnx`` is unused then and may be ``None``.
+    """
     import cv2
     dets, gt = _load(set_name)
     root = dataset_root(set_name)
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
     preds, det_ms, corner_ms = {}, {}, {}
-    corners_tsv = out / "corners.tsv"
 
-    dets_tsv = out / "dets.tsv"
-    with open(dets_tsv, "w", encoding="utf-8") as f:
-        for rec in dets:
-            path = str(root / rec["image"])
-            for b in rec["boxes"]:
-                f.write(f"{path}\t{rec['det_ms']}\t{b[0]} {b[1]} {b[2]} {b[3]}\n")
-
-    if backend == "python":
-        runner = CornerRunner(onnx, input_size=input_size, norm=norm)
-        for rec in dets:
-            path = str(root / rec["image"])
-            img = cv2.imread(path)
-            if img is None:
-                continue
-            quads, ms = runner.run(img, [b[:4] for b in rec["boxes"]],
-                                   score_thr=score_thr,
-                                   mass_range=(mass_min, mass_max))
-            det_ms[path] = rec["det_ms"]
-            corner_ms[path] = ms
-            # Quads only: the python backend reports no ids, so ``preds`` here
-            # feeds the valid-crop rate and the shared decoder writes corners.tsv.
-            preds.setdefault(path, [])
-            for q in quads:
-                preds[path].append(q)
-        with open(corners_tsv, "w", encoding="utf-8") as f:
-            for path, quads in preds.items():
-                for q in quads:
-                    f.write(f"{path}\t{det_ms[path]}\t{corner_ms[path]}")
-                    for x, y in q:
-                        f.write(f"\t{x} {y}")
-                    f.write("\n")
+    if corners_tsv:
+        corners_path = Path(corners_tsv)
+        preds, det_ms, corner_ms = _read_corners(corners_path)
+        if not preds:
+            raise SystemExit(f"no corner rows in {corners_path}")
     else:
-        exe = ROOT / "cpp/build/Release/cr64_probe.exe"
-        probe_time = out / "corner_time.tsv"
-        subprocess.run([str(exe), "--in", str(dets_tsv), "--out",
-                        str(corners_tsv), "--onnx", str(onnx),
-                        "--crop", str(input_size),
-                        "--score-thr", str(score_thr),
-                        "--mass-min", str(mass_min),
-                        "--mass-max", str(mass_max),
-                        "--time", str(probe_time)], check=True, env=_cpp_env())
-        for line in corners_tsv.read_text(encoding="utf-8").splitlines():
-            p = line.split("\t")
-            if len(p) < 7:
-                continue
-            q = np.array([[float(v) for v in pt.split()] for pt in p[3:7]],
-                         np.float32)
-            preds.setdefault(p[0], []).append(q)
-        for rec in dets:
-            det_ms[str(root / rec["image"])] = rec["det_ms"]
-        corner_ms = _read_times(probe_time)
+        corners_path = out / "corners.tsv"
+        dets_tsv = out / "dets.tsv"
+        with open(dets_tsv, "w", encoding="utf-8") as f:
+            for rec in dets:
+                path = str(root / rec["image"])
+                for b in rec["boxes"]:
+                    f.write(f"{path}\t{rec['det_ms']}"
+                            f"\t{b[0]} {b[1]} {b[2]} {b[3]}\n")
+
+        if backend == "python":
+            runner = CornerRunner(onnx, input_size=input_size, norm=norm)
+            for rec in dets:
+                path = str(root / rec["image"])
+                img = cv2.imread(path)
+                if img is None:
+                    continue
+                quads, ms = runner.run(img, [b[:4] for b in rec["boxes"]],
+                                       score_thr=score_thr,
+                                       mass_range=(mass_min, mass_max))
+                det_ms[path] = rec["det_ms"]
+                corner_ms[path] = ms
+                # Quads only: the python backend reports no ids, so ``preds``
+                # here feeds the valid-crop rate and the shared decoder writes
+                # corners.tsv.
+                preds.setdefault(path, [])
+                for q in quads:
+                    preds[path].append(q)
+            with open(corners_path, "w", encoding="utf-8") as f:
+                for path, quads in preds.items():
+                    for q in quads:
+                        f.write(f"{path}\t{det_ms[path]}\t{corner_ms[path]}")
+                        for x, y in q:
+                            f.write(f"\t{x} {y}")
+                        f.write("\n")
+        else:
+            exe = ROOT / "cpp/build/Release/cr64_probe.exe"
+            probe_time = out / "corner_time.tsv"
+            subprocess.run([str(exe), "--in", str(dets_tsv), "--out",
+                            str(corners_path), "--onnx", str(onnx),
+                            "--crop", str(input_size),
+                            "--score-thr", str(score_thr),
+                            "--mass-min", str(mass_min),
+                            "--mass-max", str(mass_max),
+                            "--time", str(probe_time)], check=True, env=_cpp_env())
+            for line in corners_path.read_text(encoding="utf-8").splitlines():
+                p = line.split("\t")
+                if len(p) < 7:
+                    continue
+                q = np.array([[float(v) for v in pt.split()] for pt in p[3:7]],
+                             np.float32)
+                preds.setdefault(p[0], []).append(q)
+            for rec in dets:
+                det_ms[str(root / rec["image"])] = rec["det_ms"]
+            corner_ms = _read_times(probe_time)
 
     pred_tsv = out / "pred.tsv"
     time_tsv = out / "decode_time.tsv"
     subprocess.run([str(ROOT / "cpp/build/Release/decode_bench.exe"),
-                    "--in", str(corners_tsv), "--pred", str(pred_tsv),
+                    "--in", str(corners_path), "--pred", str(pred_tsv),
                     "--time", str(time_tsv), "--onnx",
                     str(ROOT / "assets/decoder/md64_dict.onnx"),
-                    "--hthr", "0.15"], check=True, env=_cpp_env())
+                    "--hthr", "0.15", "--topk", str(int(decoder_topk))],
+                   check=True, env=_cpp_env())
     key_of = {str(root / k): k for k in gt}
     decoded = _read_decoded(pred_tsv, key_of)
 
@@ -221,7 +260,7 @@ def run_set(set_name, onnx, out_dir, backend="python", tolerance=10.0,
     keys = list(corner_ms)
     m.update({
         "n_gt_all": sum(len(v) for v in gt.values()),
-        "n_img": len(dets),
+        "n_img": len(dets) if not corners_tsv else len(preds),
         "corner_valid_rate": sum(1 for qs in preds.values() if qs) / max(len(dets), 1),
         "det_ms": statistics.median(det_ms.values()) if det_ms else 0,
         "corner_ms": statistics.median(corner_ms.values()) if corner_ms else 0,
@@ -230,6 +269,8 @@ def run_set(set_name, onnx, out_dir, backend="python", tolerance=10.0,
             [det_ms.get(k, 0) + corner_ms.get(k, 0) + dec_map.get(k, 0)
              for k in keys]) if keys else 0,
         "set": set_name, "backend": backend,
+        "corner_source": "tsv" if corners_tsv else backend,
+        "decoder_topk": int(decoder_topk),
     })
     (out / "results.json").write_text(json.dumps(m, indent=2), encoding="utf-8")
     return m
@@ -238,7 +279,8 @@ def run_set(set_name, onnx, out_dir, backend="python", tolerance=10.0,
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--set", required=True, choices=["fa", "gplus_ho", "liu4k"])
-    ap.add_argument("--onnx", required=True)
+    ap.add_argument("--onnx", default=None,
+                    help="corner model; required unless --corners-tsv is given")
     ap.add_argument("--backend", default="python", choices=["python", "cpp"])
     ap.add_argument("--out", required=True)
     ap.add_argument("--tol", type=float, default=10.0)
@@ -247,10 +289,16 @@ def main():
     ap.add_argument("--mass-max", type=float, default=80.0)
     ap.add_argument("--input-size", type=int, default=64)
     ap.add_argument("--norm", default="minmax", choices=["minmax", "255"])
+    ap.add_argument("--decoder-topk", type=int, default=3, choices=[1, 2, 3, 4],
+                    help="decoder size-head search width (4 = all sizes)")
+    ap.add_argument("--corners-tsv", default=None,
+                    help="decode this corners TSV instead of a corner stage")
     args = ap.parse_args()
+    if not args.corners_tsv and not args.onnx:
+        ap.error("--onnx is required unless --corners-tsv is given")
     m = run_set(args.set, args.onnx, args.out, args.backend, args.tol,
                 args.score_thr, args.mass_min, args.mass_max, args.input_size,
-                args.norm)
+                args.norm, args.decoder_topk, args.corners_tsv)
     print(json.dumps(m, indent=2))
 
 

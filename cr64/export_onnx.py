@@ -8,9 +8,11 @@ NCHW in the same BGR order and normalization as ``cr64.data``, and outputs
 
 Only Conv/BatchNorm/ReLU/Resize/Concat are emitted: ``Cr64Net`` fixes every
 spatial step with bilinear ``Resize``, so the graph has no ``ConvTranspose``
-and stays inside the ops OpenCV 4.13's ONNX importer accepts. Opset 17 is the
-newest version that importer handles and covers all of the above. Batch is
-dynamic so the C++ side can feed one crop or a whole batch without re-export.
+and stays inside the ops the OpenCV 5.x ONNX importer accepts (the harness is
+built and measured against OpenCV 5.1.0; the 4.13 importer accepts the same
+ops). Opset 17 is the newest version that importer handles and covers all of
+the above. Batch is dynamic so the C++ side can feed one crop or a whole batch
+without re-export.
 """
 
 import argparse

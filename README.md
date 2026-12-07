@@ -25,7 +25,9 @@ not redistributed; see `NOTICE` and `assets/ASSETS.md`.
 
 Protocol: the frozen `assets/dets` boxes, the same `md64` C++ decoder
 (`assets/decoder/md64_dict.onnx`), hit@10 px (decoded id in the GT set and mean corner
-distance <= 10 px). The reference is the DeepArUco corner stage re-scored on the same
+distance <= 10 px). `n_gt` counts only images with at least one decoded row (the `eval_cpp`
+convention), so a failing corner stage cannot dilute the hit rate; the unconditional count
+is `n_gt_all`. The reference is the DeepArUco corner stage re-scored on the same
 frozen dets, decoder and protocol (E1.6); the historical `.904 / 1.000 / .835` is not the
 comparison.
 
@@ -35,7 +37,7 @@ comparison.
 | G+HO hit | 1.000 | 1.000 | equal |
 | Liu4K hit | .856 | .869 | lead |
 | FA extra | 0.60 | 0.99 | fail |
-| G+HO extra | 0.99 | 1.00 | annotation floor |
+| G+HO extra | 0.99 | 1.00 | fail (+0.01, annotation floor) |
 | Liu4K extra | 3.74 | 3.28 | better |
 | C++ corner_ms FA/G+/Liu | 2.7/2.2/5.3 | 3.69/2.82/9.66 | fail |
 
@@ -53,17 +55,20 @@ by one decoded row, 3.29 vs 3.28).
   sub-pixel different quad (E1, E1.6, E8).
 - Searching the fourth size (E1.5) and sweeping five quad scales with a best/vote consensus
   (E8) both move the race without closing it; neither was adopted.
-- The speed gap is compute-bound, not overhead-bound: 86-87% of C++ `corner_ms` is the
-  single batched `cv::dnn` forward, every thread/winograd/batching knob was measured and
-  none closes it (E1.7). A width-0.5 net cuts the arithmetic 3.9x but still misses the
-  Liu4K target under every reading (E7), so it did not qualify as a speed tier.
+- The speed gap is compute-bound, not overhead-bound: 84-87% of C++ `corner_ms` is the
+  single batched `cv::dnn` forward (86% of the pre+forward+decode split), and every
+  thread/winograd/batching knob was measured - none closes it (E1.7). A width-0.5 net cuts
+  the arithmetic 3.9x but still misses the Liu4K target under every reading (E7), so it did
+  not qualify as a speed tier.
 
 ## Not accepted: what is missing
 
-Accuracy needs a decoder fix, not a better corner net: a per-size calibrated decode score
-(or quads optimized for decode rather than for GT distance) is the remaining FA lead, and
-it was deliberately not tuned on these evaluation sets. Speed needs a cheaper net or
-quantization - the measured width-0.5 variant is not enough on Liu4K.
+The FA gap localizes to the decoder, not to a better corner net: a per-size calibrated decode
+score (or quads optimized for decode rather than for GT distance) is the remaining candidate
+lever, but why the reference's quads land on the winning side of the cross-size race more
+often is still unexplained (E1.6), and nothing here was tuned on these evaluation sets.
+Speed needs a cheaper net or quantization - the measured width-0.5 variant is not enough on
+Liu4K.
 
 ## Negative results
 
@@ -78,8 +83,15 @@ E1.7, E7, E8).
 
 ## Reproduce
 
-The decoder is a C++ binary shared by both corner backends, so build it first. `cmake` and
-the OpenCV C++ dev package (4.13) are required; dataset images are not included.
+The decoder is a C++ binary shared by both corner backends, so build it first. `cmake`, a
+C++17 compiler and an OpenCV C++ dev package are required; dataset images are not included.
+The C++ harness assumes Windows with the multi-config Visual Studio generator, so the
+binaries are looked up under `cpp/build/Release/`. The numbers in this repository were
+measured on OpenCV 5.1.0 installed at `C:/opencv_pkg5/opencv/build/x64/vc16/bin` (a
+host-specific absolute path); OpenCV 4.13 also builds the harness. Point `CR64_OPENCV_BIN`
+at the directory holding the OpenCV DLLs when they live elsewhere, and set the dataset
+roots either in `configs/datasets.yaml` or with the `CR64_FA_ROOT`, `CR64_GPLUS_ROOT` and
+`CR64_LIU_ROOT` environment overrides.
 
 ```bash
 python -m pip install -r requirements.txt
@@ -90,10 +102,10 @@ python -c "from cr64.evaluate import dataset_root as d; print(d('fa'), d('gplus_
 
 # data: FlyingArUco v2 / reg_luma_bc (CC-BY-4.0, Zenodo 10.5281/zenodo.14053985)
 python tools/download_data.py --files reg_luma_bc.tar.gz
-python tools/prepare_cache.py --csv data/reg_luma_bc/reg_luma_bc/train.csv \
-    --images data/reg_luma_bc/reg_luma_bc --out cache/reg64/train
-python tools/prepare_cache.py --csv data/reg_luma_bc/reg_luma_bc/valid.csv \
-    --images data/reg_luma_bc/reg_luma_bc --out cache/reg64/valid
+python tools/prepare_cache.py --csv data/reg_luma_bc/train.csv \
+    --images data/reg_luma_bc --out cache/reg64/train
+python tools/prepare_cache.py --csv data/reg_luma_bc/valid.csv \
+    --images data/reg_luma_bc --out cache/reg64/valid
 
 # train (30 epochs, ~24 min in the E1 run), export, evaluate
 python -m cr64.train --train-cache cache/reg64/train --valid-cache cache/reg64/valid \
@@ -116,8 +128,10 @@ dataset paths are committed.
 ## License
 
 Code and model weights are Apache-2.0 (see `LICENSE` and `NOTICE`). Training data is
-CC-BY-4.0 and attributed in `NOTICE`; the dataset images are not redistributed. Evaluation
-assets are project-owned, documented in `assets/ASSETS.md`. No AGPL-3.0 artifact (DeepArUco
-code, `reg_hmap_8.h5`, or any derived export) is included.
+CC-BY-4.0 and attributed in `NOTICE`; the dataset images are not redistributed. The frozen
+dets and the `md64` decoder / detector ONNX files are project-owned; the GT corner JSON is
+derived and filtered from the upstream CC-BY-4.0 annotations (G+ArUco, Liu4K) and stays
+under their terms with attribution - see `NOTICE` and `assets/ASSETS.md`. No AGPL-3.0
+artifact (DeepArUco code, `reg_hmap_8.h5`, or any derived export) is included.
 
 See `docs/experiments.md` for every measurement and `docs/superpowers/specs/` for the design.

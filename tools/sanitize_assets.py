@@ -8,6 +8,11 @@ declared in ``configs/datasets.yaml``.
 
 Ground truth keeps only boxes whose ``dict_name`` is one of the 17 md64
 dictionaries the decoder knows and that carry four corners.
+
+The upstream corner annotations are CC-BY-4.0 (FlyingArUco v2, G+ArUco,
+Liu4K); this tool only filters and re-keys them, so the CC-BY-4.0 terms and the
+attribution written into ``ASSETS.md`` travel with the output - the GT JSON is
+not project-owned Apache-2.0 content.
 """
 
 import argparse
@@ -94,14 +99,30 @@ def main():
     (out / "ASSETS.md").write_text(
         "# Evaluation assets\n\n"
         "- `dets/*.json`: frozen detector boxes from `opt_Aruco/final_e2e`; "
-        "images identified by dataset-relative keys.\n"
-        "- `gt/*.json`: ground-truth corners filtered to the 17 md64 dictionaries.\n"
-        "- `decoder/md64_dict.onnx`: project-owned md64 decoder weights.\n"
+        "images identified by dataset-relative keys. Project-owned, Apache-2.0.\n"
+        "- `gt/*.json`: ground-truth corners filtered to the 17 md64 dictionaries. "
+        "Derived and filtered from the upstream annotations of FA, G+ArUco and "
+        "Liu4K (see Attribution); redistributed under their CC-BY-4.0 terms, not "
+        "project-owned Apache-2.0.\n"
+        "- `decoder/md64_dict.onnx`: project-owned md64 decoder weights, "
+        "Apache-2.0.\n"
         "- `detector/yunet_aruco_v62_mixreal3.onnx`: project-owned detector, "
         "included for provenance; evaluation uses the frozen dets and does not "
         "rerun detection.\n\n"
-        "Datasets are CC-BY-4.0 and are not redistributed here. "
+        "Dataset images are CC-BY-4.0 and are not redistributed here. "
         "Set roots in `configs/datasets.yaml`.\n"
+        "\n"
+        "## Attribution\n\n"
+        "Corner annotations, CC-BY-4.0 "
+        "(https://creativecommons.org/licenses/by/4.0/):\n"
+        "- FA: FlyingArUco v2 Dataset, Zenodo 10.5281/zenodo.14053985, "
+        "Berral-Soler, Muñoz-Salinas, Medina-Carnicer, Marín-Jiménez.\n"
+        "- G+ArUco: Zenodo 10.5281/zenodo.21027919, Romero-Ramírez, "
+        "Muñoz-Salinas, Garrido-Jurado.\n"
+        "- Liu4K (aruco_nano): Zenodo 10.5281/zenodo.18667018, Muñoz-Salinas.\n\n"
+        "`gt/*.json` holds derived, dictionary-filtered copies of those "
+        "annotations; the upstream CC-BY-4.0 terms and the attribution above "
+        "apply to it.\n"
         "\n"
         "## Format\n\n"
         "- Image keys are relative to the set root (`441.jpg`; G+HO keeps the "

@@ -10,7 +10,8 @@ and FA extra fail, G+HO is equal, Liu4K leads, and all three latency cells fail 
 Python/ORT arm misses its targets too). The FA gap is decoder-side (E1, E1.6); the
 candidate fixes tried against it (E1.5 top-4, E8 multi-scale) and the width-0.5 speed tier
 (E7) are all negative. The acceptance table lives in `README.md`; each experiment below is
-self-contained with its own gate, attribution and commands.
+self-contained with its own gate, attribution and commands. The spec's E2-E6 rounds were
+not run; the last section states why, and that the score/mass gates were never calibrated.
 
 ## E1: 64px baseline (2026-12-07)
 
@@ -359,9 +360,9 @@ breakdown says why, and which levers were measured:
 | gplus_ho | 0.10 | 2.37 | 0.28 | 2.75 | 2.82 |
 | liu4k | 0.51 | 8.09 | 0.80 | 9.40 | 9.62 |
 
-86-87% of corner_ms is the single batched `cv::dnn` forward. Levers, all measured on all
-three sets (corner_ms p50, fa / G+HO / Liu4K; single runs, so compare within the +/-3%
-spread above):
+84-87% of corner_ms is the single batched `cv::dnn` forward (86% of the pre+forward+decode
+split). Levers, all measured on all three sets (corner_ms p50, fa / G+HO / Liu4K; single
+runs, so compare within the +/-3% spread above):
 
 | lever | setting | measured | verdict |
 |---|---|---|---|
@@ -413,7 +414,7 @@ cpp/build/Release/cr64_parity.exe --onnx weights/cr64_64.onnx \
 
 ## E7: width-0.5 speed tier (2026-12-08)
 
-E1.7 left the C++ corner stage 1.28-1.82x over the 2.7 / 2.2 / 5.3 ms target, with 86-87% of
+E1.7 left the C++ corner stage 1.28-1.82x over the 2.7 / 2.2 / 5.3 ms target, with 84-87% of
 `corner_ms` inside the batched `cv::dnn` forward. The cheapest model-side lever that is not
 quantization is a narrower net: `Cr64Net(width=0.5)` (E7a) drops the graph from 227.6 to 57.9
 MMAC per 64 px crop at the same 64x64 head grid. This trains that variant with the E1 recipe
@@ -687,3 +688,28 @@ FA E1) is not comparable across arms because the matrix ran while other jobs sha
 the cost claim above is the quiet-host probe and no gate used those numbers. Finally, `vote`
 can keep a row's id while changing its `size`; a consumer that needs `size` calibrated should
 read the winning candidate, not a vote.
+
+## Not run: spec rounds E2-E6 and the gate calibration (2026-12-08)
+
+The spec's stage table (spec §9) lists six rounds: E1 64 px baseline, E2 96 vs 64 px input,
+E3 min-max vs /255, E4 argmax vs centroid+offset vs top-k plus the score/area gate sweep,
+E5 geometric jitter strength and the optional second FlyingArUco crop, E6 sigma / offset
+weight / focal parameters. Only E1 was run, plus the follow-ups E1.5-E1.7, E7 and E8; E2-E6
+were not. Each of them changes the model, the input pipeline or the training recipe, so each
+needs a full 30-epoch retrain (~24 min on this host), a re-export, a C++ probe rebuild and a
+three-set evaluation - about the same budget as E1 - while E1's attribution had already
+localized the FA gap to the decoder's cross-size score, which none of E2-E6 touches. With
+the acceptance gate already failed on FA hit and on every latency cell, the remaining budget
+went into the decoder-side and speed probes (E1.5, E7, E8) and into the same-assets
+reference (E1.6). No result is claimed for E2-E6: 96 px, /255, the decode-variant and gate
+sweeps, the augmentation strength and the sigma/offset/focal variants are specified but
+unmeasured, so the 64 px min-max recipe shipped here is the E1 recipe by default, not a
+selected optimum.
+
+One consequence for the protocol: the corner score gate (0.2) and the mass gate (1-80) are
+hard-coded defaults (`cr64/evaluate.py`, `cr64/infer.py`, `cr64/decode.py`,
+`cpp/cr64_probe.cpp`) that were
+never calibrated on `reg_luma_bc` `valid.csv` as spec §7 requires. They were fixed once
+before the evaluation runs and held identical across every arm (cr64, same-assets reference,
+GT oracle), so they cannot have flattered cr64 relative to the reference - but they are
+uncalibrated, not tuned.

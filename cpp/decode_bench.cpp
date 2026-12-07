@@ -285,7 +285,7 @@ static std::vector<std::string> splitTab(const std::string &line) {
 
 int main(int argc, char **argv) {
     std::string inPath, predPath, timePath;
-    std::string onnx = "work_dirs/multidict_decoder/md64_dict.onnx";
+    std::string onnx = "assets/decoder/md64_dict.onnx";
     std::string scaleCsv = "1.0";
     std::string consensus = "best";
     float hthr = 0.15f;

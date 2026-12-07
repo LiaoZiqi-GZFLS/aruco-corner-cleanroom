@@ -74,6 +74,11 @@ def main() -> None:
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
+    # Reproducibility record (spec §6/§10): the exact CLI of this run, next to
+    # the weights, so the recipe of a checkpoint does not live only in shell
+    # history.
+    (out / "config.json").write_text(json.dumps(vars(args), indent=2),
+                                     encoding="utf-8")
 
     train_ds = RegLumaDataset(args.train_cache, args.input_size, args.norm,
                               augment=True, limit=args.limit or None,

@@ -3,7 +3,10 @@
 Protocol (the ``opt_Aruco`` ``eval_cpp`` convention): the corner stage consumes
 the frozen detection boxes and never reruns detection. A prediction hits when a
 GT marker of the same id on the same image has a mean corner distance within
-``tolerance``; a prediction that matches nothing is an extra. Ground truth is
+``tolerance``; a prediction that matches nothing is an extra. Matching is by
+marker id only: ``dict_name`` is deliberately ignored (the frozen GT spans 17
+dictionaries and ids repeat across them), so a decoded id that exists in any of
+them can claim the GT of the same id. Ground truth is
 counted only on images that produced at least one decoded marker, so a failed
 corner stage cannot be hidden by diluting the denominator; the unconditional
 total is reported separately as ``n_gt_all``.
@@ -239,6 +242,12 @@ def run_set(set_name, onnx, out_dir, backend="python", tolerance=10.0,
     and scored as-is, so the corner timing median is whatever that file says
     (0 for the GT oracle). ``onnx`` is unused then and may be ``None``.
     """
+    if backend == "cpp" and norm != "minmax":
+        raise SystemExit(
+            f"--norm {norm} is not supported by the cpp backend: "
+            f"cpp/build/Release/cr64_probe.exe normalizes min-max only, so the "
+            f"flag would be silently ignored; use --backend python or "
+            f"--norm minmax")
     import cv2
     dets, gt = _load(set_name)
     root = dataset_root(set_name)
@@ -306,6 +315,13 @@ def run_set(set_name, onnx, out_dir, backend="python", tolerance=10.0,
             for rec in dets:
                 det_ms[str(root / rec["image"])] = rec["det_ms"]
             corner_ms = _read_times(probe_time)
+            if not corner_ms:
+                # Without the --time sidecar corner_ms/total_ms would silently
+                # report 0.0, which reads as an impossibly fast corner stage.
+                raise SystemExit(
+                    f"cpp backend wrote no corner timings ({probe_time} is "
+                    f"missing or empty): corner_ms/total_ms would be reported "
+                    f"as 0.0; check that cr64_probe.exe ran with --time")
 
     pred_tsv = out / "pred.tsv"
     time_tsv = out / "decode_time.tsv"

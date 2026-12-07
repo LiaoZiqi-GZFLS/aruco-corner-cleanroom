@@ -27,7 +27,7 @@ def _need_binary():
     if not EXE.exists():
         pytest.skip(f"{EXE} is not built")
     if not ONNX.exists():
-        pytest.skip(f"{ONNX} is not present (assets are not committed)")
+        pytest.skip(f"{ONNX} is not present")
 
 
 def _scene(tmp_path):

@@ -1,3 +1,4 @@
+import json
 import subprocess
 import sys
 from pathlib import Path
@@ -36,3 +37,5 @@ def _run_smoke(tmp_path, *extra):
            "--limit", "8", "--out", str(out), *extra]
     subprocess.run(cmd, check=True, cwd=Path(__file__).resolve().parents[1])
     assert (out / "best.pth").exists() and (out / "log.jsonl").exists()
+    config = json.loads((out / "config.json").read_text(encoding="utf-8"))
+    assert config["epochs"] == 1 and config["limit"] == 8

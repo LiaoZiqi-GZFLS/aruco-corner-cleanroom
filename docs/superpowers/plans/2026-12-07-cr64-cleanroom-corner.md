@@ -390,8 +390,8 @@ Expected: 2 passed.
 Run:
 ```bash
 ../opt_Aruco/.venv/Scripts/python.exe tools/download_data.py --files reg_luma_bc.tar.gz
-../opt_Aruco/.venv/Scripts/python.exe tools/prepare_cache.py --csv data/reg_luma_bc/reg_luma_bc/train.csv --images data/reg_luma_bc/reg_luma_bc --out cache/reg64/train
-../opt_Aruco/.venv/Scripts/python.exe tools/prepare_cache.py --csv data/reg_luma_bc/reg_luma_bc/valid.csv --images data/reg_luma_bc/reg_luma_bc --out cache/reg64/valid
+../opt_Aruco/.venv/Scripts/python.exe tools/prepare_cache.py --csv data/reg_luma_bc/train.csv --images data/reg_luma_bc --out cache/reg64/train
+../opt_Aruco/.venv/Scripts/python.exe tools/prepare_cache.py --csv data/reg_luma_bc/valid.csv --images data/reg_luma_bc --out cache/reg64/valid
 ```
 Expected: train meta count 103850, valid count 25850; `cache/reg64/*/images.npy` ~1.3GB / ~320MB.
 

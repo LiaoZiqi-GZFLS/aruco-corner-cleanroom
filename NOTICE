@@ -14,10 +14,21 @@ No AGPL-3.0 artifact is included: no DeepArUco code, no reg_hmap_8.h5, no
 export, corner dump or per-run output derived from it. DeepArUco appears only
 as a measured reference score in README.md and docs/experiments.md.
 
-Training data (CC-BY-4.0, attribution required):
+Training data (CC-BY-4.0, attribution required, https://creativecommons.org/licenses/by/4.0/):
 - FlyingArUco v2 Dataset, Zenodo 10.5281/zenodo.14053985,
-  Berral-Soler, Munoz-Salinas, Medina-Carnicer, Marin-Jimenez.
+  Berral-Soler, Muñoz-Salinas, Medina-Carnicer, Marín-Jiménez.
 - reg_luma_bc, derived from the same Zenodo record, CC-BY-4.0.
 
-Evaluation assets (detector, md64 decoder, frozen dets/gt) are project-owned
-and distributed under Apache-2.0 with this repository; see assets/ASSETS.md.
+Evaluation ground truth (CC-BY-4.0, attribution required, same licence URI):
+- G+ArUco, Zenodo 10.5281/zenodo.21027919,
+  Romero-Ramírez, Muñoz-Salinas, Garrido-Jurado.
+- Liu4K (aruco_nano test set), Zenodo 10.5281/zenodo.18667018,
+  Muñoz-Salinas.
+The assets/gt/*.json corner annotations are derived and filtered from these
+upstream annotations to the 17 md64 dictionaries. They are redistributed here
+under the upstream CC-BY-4.0 terms with the attribution above; they are not
+project-owned Apache-2.0 content.
+
+Project-owned evaluation assets (Apache-2.0 with this repository): the frozen
+detector boxes (assets/dets), the md64 decoder weights and the detector ONNX
+file. See assets/ASSETS.md.

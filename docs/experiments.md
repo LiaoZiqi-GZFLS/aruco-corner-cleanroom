@@ -455,21 +455,21 @@ Same probe, same decoder, `cv::getNumThreads()` = 32 (16C/32T Ryzen 9 7945HX), n
 |---|---:|---:|---:|---:|---:|---:|---|
 | fa | 3.69 | 5.77 / 6.69 | 3.20 / 4.09 | 0.55 / 0.61 | **2.0-2.3** | 2.7 | pass |
 | gplus_ho | 2.82 | 4.10 / 4.31 | 2.40 / 3.14 | 0.59 / 0.73 | **1.6-2.1** | 2.2 | pass |
-| liu4k | 9.66 | 17.15 / 17.78 | 10.55 / 11.44 | 0.62 / 0.64 | **6.2-7.5** | 5.3 | **fail** |
+| liu4k | 9.66 | 17.15 / 17.78 | 10.55 / 11.44 | 0.62 / 0.64 | **5.9-7.5** | 5.3 | **fail** |
 
 Min/median are over 7 interleaved repetitions per set (the two models alternate so load drift
 hits both arms). The normalised column is `w05 x E1_quiet / E1_control` per set, i.e. the
 contemporaneous E1 arm is the load meter; the control was 1.56 / 1.45 / 1.78x its E1.7 value.
 A second, independent estimate agrees on the verdict: w05's single-thread cost, de-loaded by
 the E1 single-thread control and scaled by w05's measured 1->32 thread factor, gives fa ~2.3,
-G+HO ~1.7 and Liu4K ~7.5 ms (the two methods bracket Liu4K at 6.2-7.5). The recorded
+G+HO ~1.7 and Liu4K ~7.5 ms (the two methods bracket Liu4K at 5.9-7.5). The recorded
 `runs/cpp_w05` `results.json` runs (one pass each, same load) read 4.14 / 3.07 / 10.11 ms.
 
 Python/ORT arm, same session (this arm is engine-overhead dominated, not model dominated):
 corner_ms E1 26.11 / 18.09 / 63.94 against w05 24.05 / 15.90 / 59.12, i.e. only 7-12% faster.
 
 **Gate: FAIL.** Latency is over target on every set as measured raw, and over on Liu4K by
-17-42% after normalisation, so w05 does not qualify as a named speed tier and the single
+11-42% after normalisation, so w05 does not qualify as a named speed tier and the single
 accuracy model stays. Accuracy, by contrast, passes its arm outright. The extra 6x6 decodes
 and the better hit rate make w05 the better *accuracy* model on these sets, but that is not
 what this gate asked and nothing was tuned toward it.

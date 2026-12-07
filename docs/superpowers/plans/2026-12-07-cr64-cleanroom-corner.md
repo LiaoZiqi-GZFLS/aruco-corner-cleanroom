@@ -1884,12 +1884,14 @@ def run_set(set_name, onnx, out_dir, backend="python", tolerance=10.0,
     else:
         corners_tsv = out / "corners.tsv"
         exe = ROOT / "cpp/build/Release/cr64_probe.exe"
+        probe_time = out / "corner_time.tsv"
         subprocess.run([str(exe), "--in", str(dets_tsv), "--out",
                         str(corners_tsv), "--onnx", str(onnx),
                         "--crop", str(input_size),
                         "--score-thr", str(score_thr),
                         "--mass-min", str(mass_min),
-                        "--mass-max", str(mass_max)], check=True)
+                        "--mass-max", str(mass_max),
+                        "--time", str(probe_time)], check=True)
         for line in corners_tsv.read_text(encoding="utf-8").splitlines():
             p = line.split("\t")
             if len(p) < 7:
@@ -1897,8 +1899,12 @@ def run_set(set_name, onnx, out_dir, backend="python", tolerance=10.0,
             q = np.array([[float(v) for v in pt.split()] for pt in p[3:7]],
                          np.float32)
             preds.setdefault(p[0], []).append(q)
-            det_ms[p[0]] = float(p[1])
-            corner_ms[p[0]] = float(p[2])
+        for rec in dets:
+            det_ms[str(root / rec["image"])] = rec["det_ms"]
+        for line in probe_time.read_text(encoding="utf-8").splitlines():
+            p = line.split("\t")
+            if len(p) >= 2:
+                corner_ms[p[0]] = float(p[1])
 
     pred_tsv = out / "pred.tsv"
     time_tsv = out / "decode_time.tsv"

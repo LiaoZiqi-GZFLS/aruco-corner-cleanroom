@@ -2196,7 +2196,7 @@ for s in fa gplus_ho liu4k; do
   $PY -m cr64.evaluate --set $s --onnx weights/cr64_noaug.onnx --out runs/e5/$s
 done
 ```
-Accept only if E1 showed a train/valid gap and no-aug improves two sets without hurting the third.
+Accept only if E1 showed a train/valid gap and no-aug improves two sets without hurting the third. Interpretation note: under `minmax`, linear gain/bias augmentation cancels except at clipping bounds, so E5's photometric conclusion must come from the `norm=255` arm (E3), never from the min-max arm.
 
 - [ ] **Step 6: E6 sigma / offset weight (short schedule)**
 

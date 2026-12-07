@@ -13,9 +13,11 @@ and FA extra fail, G+HO is equal, Liu4K leads, and all three latency cells fail 
 Python/ORT arm misses its targets too). The FA gap is decoder-side (E1, E1.6) and the
 calibrated score narrows it from 10.8 to 6.8 pt (E9b) while raising the GT-exact decode ceiling
 from .867 to .908, but the level it uses was calibrated on these sets. The other candidate fixes (E1.5 top-4, E8 multi-scale) and the width-0.5 speed
-tier (E7) are negative; E9's a-priori gate was negative at 3.0 and was adopted at 0.5 in E9b.
+tier (E7) are negative; the 96 px input A/B (E2) is negative too - 1.0 pt of FA and 2.2 pt
+of Liu4K hit lost for 2.1-2.4x corner cost, so 64 px stays. E9's a-priori gate was negative
+at 3.0 and was adopted at 0.5 in E9b.
 The acceptance table lives in `README.md`; each experiment below is self-contained with its
-own gate, attribution and commands. The spec's E2-E6 rounds were not run; the last section
+own gate, attribution and commands. The spec's E3-E6 rounds were not run; the last section
 states why, and that the score/mass gates were never calibrated.
 
 ## E1: 64px baseline (2026-12-07)
@@ -986,22 +988,109 @@ Every command block earlier in this file that predates E9b (E1, E1.5, E1.6, E7, 
 run with `hamming` as the decoder default; they reproduce their archived numbers only with an
 explicit `--decoder-score-mode hamming` (the E8 and E9 blocks above now carry it).
 
-## Not run: spec rounds E2-E6 and the gate calibration (2026-12-08)
+## E2: 96 px input A/B (2026-12-08)
+
+The never-run spec round E2, retrained now that the decoder default is settled, so both arms
+are measured under the E9b `logp` 0.5 rule. Same data, same recipe, same valid-only selection
+as E1; the only change is the input grid. `weights/cr64_96.onnx` (1,160,100 B, same byte size
+as the 64 px export, opset 17, 1x3x96x96, dynamic batch), export parity hm 2.86e-06 /
+off 8.94e-07, best epoch 28 of 30 (35 min on this host against E1's 24 min).
+
+Read the caveat before the table: `tools/prepare_cache.py` fixes the crop cache at 64x64, so
+`--input-size 96` trains **and validates on upscaled 64 px crops**; only the evaluation crops
+are resized from the native image. This A/B therefore measures the 96 px head grid on
+upsampled training data, not native 96 px training crops. A native-resolution cache remains
+unmeasured.
+
+| set | arm | hit | extra/img | corner_ms python | corner_ms cpp |
+|---|---|---:|---:|---:|---:|
+| fa | E1 64 | .862 | 0.19 | 13.66 | 3.73 |
+| fa | E2 96 | .852 | 0.27 | 32.86 | 7.91 |
+| gplus_ho | E1 64 | 1.000 | 1.00 | 9.94 | 3.06 |
+| gplus_ho | E2 96 | 1.000 | 1.00 | 21.34 | 5.65 |
+| liu4k | E1 64 | .905 | 0.54 | 40.33 | 9.45 |
+| liu4k | E2 96 | .883 | 0.48 | 80.29 | 20.44 |
+
+(`corner_ms` is one sample per cell on an idle host, as in E9b; the C++ column for 64 px is
+the E9b release re-run, Liu4K extra 0.55 there because of the known one-row backend
+difference, which does not appear at 96 px: both backends produce identical counts on all
+three sets here.)
+
+Row attribution (decoded rows, same `quad_dist` labelling as E1):
+
+| set | arm | rows | on GT, correct id | on GT, wrong id | off GT | median px | p90 px |
+|---|---|---:|---:|---:|---:|---:|---:|
+| fa | E1 64 | 450 | 431 | 14 | 5 | 0.33 | 0.61 |
+| fa | E2 96 | 452 | 426 | 22 | 4 | 0.30 | 0.55 |
+| gplus_ho | E1 64 | 300 | 200 | 0 | 100 | 0.60 | 0.86 |
+| gplus_ho | E2 96 | 300 | 200 | 0 | 100 | 0.53 | 0.73 |
+| liu4k | E1 64 | 914 | 862 | 10 | 42 | 1.35 | 4.17 |
+| liu4k | E2 96 | 887 | 841 | 11 | 35 | 1.16 | 3.82 |
+
+The corners are not what got worse. On every set the 96 px model's correct-id rows sit
+closer to GT (median 0.30 / 0.53 / 1.16 px against 0.33 / 0.60 / 1.35). The hit loss is
+decode- and stage-side: on FA the wrong-id rows rise 14 -> 22 under the identical decoder
+(the cross-size race is sensitive to which pixels the sampling lands on), and the corner
+stage itself emits 103 fewer Liu4K quads (1,112 against 1,215; FA 512 against 517), so fewer
+marks reach the decoder at all. Extras move in opposite directions (FA .19 -> .27, Liu4K
+.54 -> .48), so there is no consistent extra-side gain either.
+
+Decision: **not adopted.** The gate asked for >= .01 hit on FA or Liu4K without losing the
+other set by more than .005. 96 px improves neither: FA -1.0 pt, Liu4K -2.2 pt, G+HO
+unchanged, and the corner stage is 2.1-2.4x slower on both backends. The 64 px min-max model
+stays the speed/accuracy compromise. This also removes the standing "96 px untested" caveat:
+within this recipe it was tested and it lost.
+
+Concerns, stated rather than smoothed:
+
+- The training crops were 64 px upscaled (above), so a native-96 cache could still change
+  the verdict; what this run rejects is the claim that a finer head grid helps on this data
+  pipeline, which is the claim E2 was specified to test.
+- The valid selection metric is scale-relative, not comparable across grids: best was
+  0.00774 normalized at 96 (0.74 px) against 0.00729 at 64 (0.47 px), yet the eval corners
+  are closer to GT at 96. Regression on upsampled valid crops is expected to look worse at
+  the finer grid, so the number was used only to pick an epoch within the run (best 28,
+  epoch 30 ties it at 0.00774).
+- One sample per `corner_ms` cell; no latency claim is made from them beyond "materially
+  slower at the same net width".
+
+Commands (Python arm and C++ arm per set; decoder default = logp 0.5):
+
+```
+PY=../opt_Aruco/.venv/Scripts/python.exe
+$PY -m cr64.train --train-cache cache/reg64/train --valid-cache cache/reg64/valid \
+    --input-size 96 --norm minmax --epochs 30 --batch-size 64 --lr 1e-3 --workers 4 \
+    --out runs/cr64_96
+$PY -m cr64.export_onnx --ckpt runs/cr64_96/best.pth --out weights/cr64_96.onnx \
+    --input-size 96                      # parity hm=2.86e-06 off=8.94e-07
+for S in fa gplus_ho liu4k; do
+  $PY -m cr64.evaluate --set $S --onnx weights/cr64_96.onnx --input-size 96 \
+      --out runs/e2/$S
+  $PY -m cr64.evaluate --set $S --onnx weights/cr64_96.onnx --input-size 96 \
+      --backend cpp --out runs/cpp_96/$S
+done
+```
+
+## Not run: spec rounds E3-E6 and the gate calibration (2026-12-08)
 
 The spec's stage table (spec §9) lists six rounds: E1 64 px baseline, E2 96 vs 64 px input,
 E3 min-max vs /255, E4 argmax vs centroid+offset vs top-k plus the score/area gate sweep,
 E5 geometric jitter strength and the optional second FlyingArUco crop, E6 sigma / offset
-weight / focal parameters. Only E1 was run, plus the follow-ups E1.5-E1.7, E7 and E8; E2-E6
-were not. Each of them changes the model, the input pipeline or the training recipe, so each
+weight / focal parameters. Only E1 was run in the first pass, plus the follow-ups
+E1.5-E1.7, E7 and E8; E2 was run afterwards (2026-12-08, under the E9b decoder default) and
+is negative - 96 px loses 1.0 pt on FA and 2.2 pt on Liu4K and is 2.1-2.4x slower (its own
+section above). E3-E6 were not run. Each of them changes the model, the input pipeline or
+the training recipe, so each
 needs a full 30-epoch retrain (~24 min on this host), a re-export, a C++ probe rebuild and a
 three-set evaluation - about the same budget as E1 - while E1's attribution had already
-localized the FA gap to the decoder's cross-size score, which none of E2-E6 touches. With
+localized the FA gap to the decoder's cross-size score, which none of E3-E6 touches. With
 the acceptance gate already failed on FA hit and on every latency cell, the remaining budget
 went into the decoder-side and speed probes (E1.5, E7, E8) and into the same-assets
-reference (E1.6). No result is claimed for E2-E6: 96 px, /255, the decode-variant and gate
+reference (E1.6). No result is claimed for E3-E6: /255, the decode-variant and gate
 sweeps, the augmentation strength and the sigma/offset/focal variants are specified but
 unmeasured, so the 64 px min-max recipe shipped here is the E1 recipe by default, not a
-selected optimum.
+selected optimum. E2's retrain has since been paid for and returned a negative, so the
+shipped 64 px recipe now comes with one measured alternative rejected, not zero.
 
 One consequence for the protocol: the corner score gate (0.2) and the mass gate (1-80) are
 hard-coded defaults (`cr64/evaluate.py`, `cr64/infer.py`, `cr64/decode.py`,

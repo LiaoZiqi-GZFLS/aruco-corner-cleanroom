@@ -101,12 +101,13 @@ Liu4K.
 | experiment | what was tried | outcome |
 |---|---|---|
 | E1.5 | decoder size-head search width top-3 -> top-4 | FA .797 -> .743, Liu4K .869 -> .842, extras up; rejected |
+| E2 | 96 px input grid, full retrain (E1 recipe, 64 px cache upscaled to 96) | FA .862 -> .852, Liu4K .905 -> .883, extras FA .19 -> .27, G+HO unchanged, corner stage 2.1-2.4x slower; corners sit slightly closer to GT, so the loss is decode- and stage-side; rejected, 64 px kept (weights not committed) |
 | E7 | `Cr64Net(width=0.5)`, 57.9 MMAC | accuracy holds/improves, Liu4K corner_ms still over target; rejected as a speed tier (variant weights not published) |
 | E8 | 5-scale quad sweep, `best` / `vote` consensus | FA .797 -> .813 / .805, gap narrowed by 2.0 pt at 5.3x decode cost; rejected |
 | E9 | codebook-calibrated `logp` score (`p < 1e-3` gate) | extras .99 -> .00 (FA) and 3.28 -> .07 (Liu4K), every re-ranked row correct, but FA hit .797 -> .778 and Liu4K .869 -> .864 (reference scored too); rejected at that level, adopted at 0.5 in E9b |
 
 Details, row-level attribution and commands are in `docs/experiments.md` (E1, E1.5, E1.6,
-E1.7, E7, E8, E9, E9b).
+E1.7, E2, E7, E8, E9, E9b).
 
 ## Reproduce
 

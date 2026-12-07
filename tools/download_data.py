@@ -2,6 +2,8 @@
 
 import argparse
 import hashlib
+import json
+import os
 import subprocess
 import sys
 import tarfile
@@ -13,6 +15,7 @@ FILES = {
     "flyingarucov2.tar.gz": "d8438f39385bfc989028d9c7d70ca0be",
 }
 ROOT = Path(__file__).resolve().parents[1]
+SENTINEL = ".extracted-{name}.json"
 
 
 def verify_md5(path: Path, expected: str) -> bool:
@@ -54,19 +57,56 @@ def _extract(archive: Path, data_dir: Path) -> str:
     return "tarfile"
 
 
-def extract(archive: Path, data_dir: Path) -> None:
-    """Extract ``archive`` into ``data_dir`` once; reruns are a no-op."""
-    with tarfile.open(archive) as tf:
-        tops = _top_level(tf)
-    done = all(
-        (data_dir / t).exists()
-        and (not (data_dir / t).is_dir() or any((data_dir / t).iterdir()))
-        for t in tops
+def sentinel_path(archive: Path, data_dir: Path) -> Path:
+    """Marker written next to the extracted tree once the unpack has completed."""
+    return Path(data_dir) / SENTINEL.format(name=Path(archive).name)
+
+
+def _write_sentinel(archive: Path, data_dir: Path, tops: list) -> None:
+    payload = json.dumps(
+        {"archive": Path(archive).name, "bytes": Path(archive).stat().st_size, "tops": tops},
+        indent=2,
     )
-    if tops and done:
+    target = sentinel_path(archive, data_dir)
+    tmp = target.with_name(target.name + ".tmp")
+    tmp.write_text(payload, encoding="utf-8")
+    os.replace(tmp, target)
+
+
+def extraction_complete(archive: Path, data_dir: Path) -> bool:
+    """True only when a finished extraction of *this* archive is recorded in ``data_dir``."""
+    archive, data_dir = Path(archive), Path(data_dir)
+    try:
+        info = json.loads(sentinel_path(archive, data_dir).read_text(encoding="utf-8"))
+        size = archive.stat().st_size
+    except (OSError, ValueError):
+        return False
+    if not isinstance(info, dict):
+        return False
+    if info.get("archive") != archive.name or info.get("bytes") != size:
+        return False
+    tops = info.get("tops")
+    if not isinstance(tops, list) or not tops:
+        return False
+    # Belt and braces: the sentinel is useless if someone deleted the tree under it.
+    return all((data_dir / str(t)).exists() for t in tops)
+
+
+def extract(archive: Path, data_dir: Path) -> None:
+    """Extract ``archive`` into ``data_dir`` once; reruns are a no-op.
+
+    "Done" is recorded by a sentinel written *after* a successful extraction, so a
+    directory left behind by an interrupted ``tar`` is re-extracted instead of being
+    mistaken for a complete unpack (which would later surface as a FileNotFoundError
+    deep inside ``build_cache``).
+    """
+    if extraction_complete(archive, data_dir):
         print(f"already extracted {archive.name} -> {data_dir}", flush=True)
         return
+    with tarfile.open(archive) as tf:
+        tops = sorted(_top_level(tf))
     how = _extract(archive, data_dir)
+    _write_sentinel(archive, data_dir, tops)
     print(f"extracted {archive.name} -> {data_dir} ({how})", flush=True)
 
 

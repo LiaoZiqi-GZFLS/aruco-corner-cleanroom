@@ -21,7 +21,10 @@ corner backends with a pre-existing TSV (the GT-quad oracle in
 decoder and scoring; ``--decoder-topk`` is the decoder's size-head search width.
 ``--decoder-scales`` / ``--decoder-consensus`` forward the decoder's per-quad
 multi-scale sweep and the rule that folds its candidates (default ``1.0`` /
-``best``, i.e. the single-scale decode).
+``best``, i.e. the single-scale decode). ``--decoder-score-mode
+hamming|logp`` forwards the candidate ranking: ``hamming`` is the default
+``hamming / s^2`` score, ``logp`` ranks by ``-log10`` of the codebook union-bound
+chance probability and accepts at ``--decoder-logp-thr`` (default 3.0).
 """
 
 import argparse
@@ -145,6 +148,24 @@ def decoder_scales_arg(text):
     return ",".join(out)
 
 
+def logp_thr_arg(text):
+    """Validate ``--decoder-logp-thr``; nan/inf would make the gate meaningless.
+
+    ``decode_bench`` compares scores with a plain ``>=``, so a NaN threshold
+    silently rejects every candidate and an infinite one accepts none - both
+    read as a legitimate ``hit 0.0`` run, so they are rejected here.
+    """
+    try:
+        v = float(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(
+            f"invalid logp threshold {text!r}: expected a number") from None
+    if v != v or v in (float("inf"), float("-inf")):
+        raise argparse.ArgumentTypeError(
+            f"invalid logp threshold {text!r}: expected a finite number")
+    return v
+
+
 def _read_decoded(pred_tsv, key_of):
     """decode_bench rows -> ``({image key: [(marker_id, quad)]}, unmatched)``.
 
@@ -235,7 +256,8 @@ def _read_corners(corners_path):
 def run_set(set_name, onnx, out_dir, backend="python", tolerance=10.0,
             score_thr=0.2, mass_min=1.0, mass_max=80.0, input_size=64,
             norm="minmax", decoder_topk=3, corners_tsv=None,
-            decoder_scales="1.0", decoder_consensus="best"):
+            decoder_scales="1.0", decoder_consensus="best",
+            decoder_score_mode="hamming", decoder_logp_thr=3.0):
     """Evaluate one frozen set; write ``results.json`` and return its metrics.
 
     ``corners_tsv`` short-circuits the corner stage: the given TSV is decoded
@@ -331,7 +353,9 @@ def run_set(set_name, onnx, out_dir, backend="python", tolerance=10.0,
                     str(ROOT / "assets/decoder/md64_dict.onnx"),
                     "--hthr", "0.15", "--topk", str(int(decoder_topk)),
                     "--quad-scales", str(decoder_scales),
-                    "--consensus", str(decoder_consensus)],
+                    "--consensus", str(decoder_consensus),
+                    "--score-mode", str(decoder_score_mode),
+                    "--logp-thr", str(float(decoder_logp_thr))],
                    check=True, env=_cpp_env())
     key_of = {str(root / k): k for k in gt}
     decoded, unmatched = _read_decoded(pred_tsv, key_of)
@@ -356,6 +380,8 @@ def run_set(set_name, onnx, out_dir, backend="python", tolerance=10.0,
         "decoder_topk": int(decoder_topk),
         "decoder_scales": str(decoder_scales),
         "decoder_consensus": str(decoder_consensus),
+        "decoder_score_mode": str(decoder_score_mode),
+        "decoder_logp_thr": float(decoder_logp_thr),
     })
     (out / "results.json").write_text(json.dumps(m, indent=2), encoding="utf-8")
     return m
@@ -384,13 +410,21 @@ def main():
     ap.add_argument("--decoder-consensus", default="best",
                     choices=["best", "vote"],
                     help="rule folding the multi-scale candidates")
+    ap.add_argument("--decoder-score-mode", default="hamming",
+                    choices=["hamming", "logp"],
+                    help="candidate ranking: raw hamming/s^2 (default) or the "
+                         "codebook-calibrated -log10(p)")
+    ap.add_argument("--decoder-logp-thr", type=logp_thr_arg, default=3.0,
+                    help="logp arm acceptance threshold, score >= thr "
+                         "(default 3.0, i.e. p < 1e-3)")
     args = ap.parse_args()
     if not args.corners_tsv and not args.onnx:
         ap.error("--onnx is required unless --corners-tsv is given")
     m = run_set(args.set, args.onnx, args.out, args.backend, args.tol,
                 args.score_thr, args.mass_min, args.mass_max, args.input_size,
                 args.norm, args.decoder_topk, args.corners_tsv,
-                args.decoder_scales, args.decoder_consensus)
+                args.decoder_scales, args.decoder_consensus,
+                args.decoder_score_mode, args.decoder_logp_thr)
     print(json.dumps(m, indent=2))
 
 

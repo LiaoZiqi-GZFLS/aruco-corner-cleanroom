@@ -2,7 +2,9 @@
 // -> 17-dictionary 4-rotation codebook match. Input TSV comes from corners JSON.
 // `--quad-scales` decodes each quad at several scales about its centroid and
 // `--consensus best|vote` folds the candidates back into one id; the defaults
-// (1.0 / best) are the single-scale decode.
+// (1.0 / best) are the single-scale decode. `--score-mode logp` re-ranks the
+// candidates by the codebook-calibrated significance of their bit distance
+// instead of the raw `hamming / s^2`, which is not comparable across sizes.
 #include <opencv2/calib3d.hpp>
 #include <opencv2/objdetect/aruco_detector.hpp>
 #include <opencv2/objdetect/aruco_dictionary.hpp>
@@ -123,6 +125,60 @@ static int hamming(const std::vector<unsigned char> &a,
     return d;
 }
 
+// Score modes. `hamming` is the historical score (distance over s^2 cells,
+// lowest wins, accepted at <= hthr) and is kept bit-for-bit. It is not
+// comparable across sizes: the 4x4 codebook holds ~5.6k rotated codes over 2^16
+// patterns, so a 1-bit "match" (1/16) is a chance event, while the 6x6 codebook
+// holds ~6.6k codes over 2^36 patterns, so a 2-bit match is strong evidence.
+// Under a lowest-raw-score rule the 4x4 chance match displaces the correct 6x6.
+// `logp` instead scores a candidate by the union-bound chance of matching that
+// well anywhere in its own codebook:
+//
+//   p = N_s * sum_{i=0..d} C(n,i) / 2^n,  n = s^2, d = hamming distance,
+//
+// reported as score = -log10(p) (higher is better, accepted at >= logpThr).
+// The cumulative binomial terms are precomputed per n in log space (lgamma), so
+// d up to 49 never overflows a double.
+enum class ScoreMode { Hamming, LogP };
+
+struct ScoreCtx {
+    ScoreMode mode = ScoreMode::Hamming;
+    float hthr = 0.15f;    // hamming arm: accept at score <= hthr
+    float logpThr = 3.0f;  // logp arm: accept at score >= logpThr (p < 1e-3)
+};
+
+// cumLog10[d] = log10( sum_{i=0..d} C(n,i) ), accumulated by log-sum-exp.
+static std::vector<double> buildCumLog10(int n) {
+    std::vector<double> cum(n + 1);
+    double run = 0.0;
+    for (int i = 0; i <= n; ++i) {
+        double lt = std::lgamma(double(n) + 1.0) - std::lgamma(double(i) + 1.0)
+                    - std::lgamma(double(n - i) + 1.0);
+        if (i == 0) {
+            run = lt;
+        } else {
+            double m = std::max(run, lt);
+            run = m + std::log(std::exp(run - m) + std::exp(lt - m));
+        }
+        cum[i] = run / std::log(10.0);
+    }
+    return cum;
+}
+
+// tab[d] = -log10(N_s * sum_{i<=d} C(n,i) / 2^n), i.e. the logp score of a
+// candidate at Hamming distance d; built once per size so the per-candidate
+// inner loop is a single table lookup (a log10 per codebook entry was 3x the
+// whole decode cost).
+static std::vector<float> buildLogpTable(int s, size_t nCodes) {
+    int n = s * s;
+    const std::vector<double> cum = buildCumLog10(n);
+    const double base = std::log10(double(nCodes)) - double(n) * std::log10(2.0);
+    std::vector<float> tab(cum.size());
+    for (size_t d = 0; d < cum.size(); ++d)
+        tab[d] = float(-(base + cum[d]));
+    return tab;
+}
+
 static std::vector<unsigned char> sampleBits(const cv::Mat &g32, int s) {
     cv::Mat bw;
     cv::adaptiveThreshold(g32, bw, 255, cv::ADAPTIVE_THRESH_GAUSSIAN_C,
@@ -140,7 +196,8 @@ static std::vector<unsigned char> sampleBits(const cv::Mat &g32, int s) {
 struct Decode {
     bool ok = false;
     int id = -1, dict = -1, size = 0;
-    float score = 1e9f;
+    float score = 1e9f;  // reported score: hamming/s^2 or -log10(p)
+    float rank = 1e9f;   // ordering key, always lowest-is-best
 };
 
 // `topk` is how many of the four size-head logits are searched. 4 makes the
@@ -149,7 +206,8 @@ struct Decode {
 static Decode decode(const cv::Mat &gray, const Quad &quadIn,
                      cv::dnn::Net &net,
                      const std::map<int, std::vector<Code>> &codes,
-                     int topk, float hthr) {
+                     const std::map<int, std::vector<float>> &logpTab,
+                     int topk, const ScoreCtx &sc) {
     Decode ret;
     Quad q = orderQuad(quadIn);
     std::vector<cv::Point2f> src(q.begin(), q.end());
@@ -168,21 +226,27 @@ static Decode decode(const cv::Mat &gray, const Quad &quadIn,
     std::sort(idx.begin(), idx.end(), [&](int a, int b) {
         return sizeOut.at<float>(0, a) > sizeOut.at<float>(0, b);
     });
+    const bool logp = sc.mode == ScoreMode::LogP;
     float best = 1e9f;
     for (int k = 0; k < topk && k < int(SIZES.size()); ++k) {
         int s = SIZES[idx[k]];
+        const auto &tab = logpTab.at(s);
         auto bits = sampleBits(g32, s);
         for (const auto &c : codes.at(s)) {
             int d = hamming(bits, c.bits);
-            float score = d / float(s * s);
-            if (score < best) {
-                best = score;
+            float score = logp ? tab[size_t(d)] : d / float(s * s);
+            // logp: higher score is better, so the ordering key is negated.
+            float rank = logp ? -score : score;
+            if (rank < best) {
+                best = rank;
                 ret.id = c.id; ret.dict = c.dict; ret.size = s;
+                if (logp) ret.score = score;
             }
         }
     }
-    ret.score = best;
-    ret.ok = best <= hthr;
+    if (!logp) ret.score = best;  // unchanged from the hamming-only decoder
+    ret.rank = best;
+    ret.ok = ret.id >= 0 && (logp ? best <= -sc.logpThr : best <= sc.hthr);
     return ret;
 }
 
@@ -238,14 +302,15 @@ static Quad scaleQuad(const Quad &q, float s) {
     return o;
 }
 
-// `best`: the lowest-score ok candidate, first one wins ties - the single-scale
+// `best`: the lowest-rank ok candidate, first one wins ties - the single-scale
 // rule applied across scales. `vote`: the id with the most ok votes, ties broken
-// by the lowest score of that id, then by the lower id (map iteration order), so
-// the result never depends on the scale order.
+// by the lowest rank of that id, then by the lower id (map iteration order), so
+// the result never depends on the scale order. `rank` is the score itself under
+// `hamming` and its negation under `logp`, i.e. always lowest-is-best.
 static Decode consensusBest(const std::vector<Decode> &cands) {
     Decode out;
     for (const auto &d : cands)
-        if (d.ok && (!out.ok || d.score < out.score)) out = d;
+        if (d.ok && (!out.ok || d.rank < out.rank)) out = d;
     return out;
 }
 
@@ -258,7 +323,7 @@ static Decode consensusVote(const std::vector<Decode> &cands) {
     for (const auto &kv : votes) {
         float sc = 1e9f;
         for (const auto &d : cands)
-            if (d.ok && d.id == kv.first && d.score < sc) sc = d.score;
+            if (d.ok && d.id == kv.first && d.rank < sc) sc = d.rank;
         if (kv.second > bestVotes ||
             (kv.second == bestVotes && sc < bestScore)) {
             bestId = kv.first; bestVotes = kv.second; bestScore = sc;
@@ -267,7 +332,7 @@ static Decode consensusVote(const std::vector<Decode> &cands) {
     Decode out;
     if (bestId < 0) return out;
     for (const auto &d : cands)
-        if (d.ok && d.id == bestId && (!out.ok || d.score < out.score)) out = d;
+        if (d.ok && d.id == bestId && (!out.ok || d.rank < out.rank)) out = d;
     return out;
 }
 
@@ -288,7 +353,8 @@ int main(int argc, char **argv) {
     std::string onnx = "assets/decoder/md64_dict.onnx";
     std::string scaleCsv = "1.0";
     std::string consensus = "best";
-    float hthr = 0.15f;
+    std::string scoreMode = "hamming";
+    ScoreCtx sc;
     int limit = 0;
     int topk = 3;
     for (int i = 1; i < argc; ++i) {
@@ -297,17 +363,20 @@ int main(int argc, char **argv) {
         else if (a == "--pred") predPath = argv[++i];
         else if (a == "--time") timePath = argv[++i];
         else if (a == "--onnx") onnx = argv[++i];
-        else if (a == "--hthr") hthr = std::stof(argv[++i]);
+        else if (a == "--hthr") sc.hthr = std::stof(argv[++i]);
         else if (a == "--topk") topk = std::stoi(argv[++i]);
         else if (a == "--limit") limit = std::stoi(argv[++i]);
         else if (a == "--quad-scales") scaleCsv = argv[++i];
         else if (a == "--consensus") consensus = argv[++i];
+        else if (a == "--score-mode") scoreMode = argv[++i];
+        else if (a == "--logp-thr") sc.logpThr = std::stof(argv[++i]);
     }
     if (inPath.empty() || predPath.empty()) {
         std::cerr << "usage: decode_bench --in corners.tsv --pred preds.tsv "
                      "[--time timing.tsv] [--onnx model.onnx] [--hthr 0.15] "
                      "[--topk 3] [--quad-scales 1.0] "
-                     "[--consensus best|vote] [--limit N]\n";
+                     "[--consensus best|vote] [--score-mode hamming|logp] "
+                     "[--logp-thr 3.0] [--limit N]\n";
         return 2;
     }
     if (topk < 1 || topk > int(SIZES.size())) {
@@ -322,16 +391,35 @@ int main(int argc, char **argv) {
                   << consensus << "'\n";
         return 2;
     }
+    if (scoreMode == "hamming") {
+        sc.mode = ScoreMode::Hamming;
+    } else if (scoreMode == "logp") {
+        sc.mode = ScoreMode::LogP;
+    } else {
+        std::cerr << "decode_bench: --score-mode must be 'hamming' or 'logp', "
+                     "got '" << scoreMode << "'\n";
+        return 2;
+    }
+    if (!std::isfinite(sc.logpThr)) {
+        std::cerr << "decode_bench: --logp-thr must be a finite number, got "
+                  << sc.logpThr << "\n";
+        return 2;
+    }
 
     std::vector<cv::aruco::Dictionary> dicts;
     for (size_t i = 0; i < NAMES.size(); ++i)
         dicts.push_back(cv::aruco::getPredefinedDictionary(dictType(int(i))));
     std::map<int, std::vector<Code>> codes;
-    for (int s : SIZES) codes[s] = buildCodes(s, dicts);
+    std::map<int, std::vector<float>> logpTab;
+    for (int s : SIZES) {
+        codes[s] = buildCodes(s, dicts);
+        logpTab[s] = buildLogpTable(s, codes[s].size());
+    }
     for (int s : SIZES) std::cerr << "codes[" << s << "]=" << codes[s].size() << "\n";
     std::cerr << "topk=" << topk << "\n";
     std::cerr << "quad_scales=" << scaleCsv << " consensus=" << consensus
-              << "\n";
+              << " score_mode=" << scoreMode << " logp_thr=" << sc.logpThr
+              << " hthr=" << sc.hthr << "\n";
 
     cv::dnn::Net net = cv::dnn::readNetFromONNX(onnx);
     net.setPreferableBackend(cv::dnn::DNN_BACKEND_OPENCV);
@@ -374,9 +462,10 @@ int main(int argc, char **argv) {
             std::vector<Decode> cands;
             cands.reserve(scales.size());
             for (float s : scales) {
-                if (s == 1.0f) cands.push_back(decode(img, q, net, codes, topk, hthr));
+                if (s == 1.0f) cands.push_back(decode(img, q, net, codes,
+                                                      logpTab, topk, sc));
                 else cands.push_back(decode(img, scaleQuad(q, s), net, codes,
-                                            topk, hthr));
+                                            logpTab, topk, sc));
             }
             Decode d = consensus == "vote" ? consensusVote(cands)
                                            : consensusBest(cands);

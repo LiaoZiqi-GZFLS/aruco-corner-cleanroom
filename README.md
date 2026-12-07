@@ -54,7 +54,11 @@ by one decoded row, 3.29 vs 3.28).
   no per-size calibration, so a 1-2 bit 4x4 near-match beats the correct 6x6 id on a
   sub-pixel different quad (E1, E1.6, E8).
 - Searching the fourth size (E1.5) and sweeping five quad scales with a best/vote consensus
-  (E8) both move the race without closing it; neither was adopted.
+  (E8) both move the race without closing it; neither was adopted. Scoring each candidate by
+  the codebook-calibrated significance of its bit distance (E9) does fix the re-ranking - every
+  re-ranked row lands on the correct 6x6 and extras fall from 0.99 to 0.00 on FA - but the
+  a-priori `p < 1e-3` acceptance gate is stricter than `hthr` at 6x6, so FA hit drops 1.9 pt;
+  not adopted either.
 - The speed gap is compute-bound, not overhead-bound: 84-87% of C++ `corner_ms` is the
   single batched `cv::dnn` forward (86% of the pre+forward+decode split), and every
   thread/winograd/batching knob was measured - none closes it (E1.7). A width-0.5 net cuts
@@ -64,9 +68,10 @@ by one decoded row, 3.29 vs 3.28).
 ## Not accepted: what is missing
 
 The FA gap localizes to the decoder, not to a better corner net: a per-size calibrated decode
-score (or quads optimized for decode rather than for GT distance) is the remaining candidate
-lever, but why the reference's quads land on the winning side of the cross-size race more
-often is still unexplained (E1.6), and nothing here was tuned on these evaluation sets.
+score was the remaining candidate lever, and E9 tested it (the ranking is fixed, the
+acceptance level is not - see below); quads optimized for decode rather than for GT distance
+is still untried, and why the reference's quads land on the winning side of the cross-size
+race more often is still unexplained (E1.6). Nothing here was tuned on these evaluation sets.
 Speed needs a cheaper net or quantization - the measured width-0.5 variant is not enough on
 Liu4K.
 
@@ -77,9 +82,10 @@ Liu4K.
 | E1.5 | decoder size-head search width top-3 -> top-4 | FA .797 -> .743, Liu4K .869 -> .842, extras up; rejected |
 | E7 | `Cr64Net(width=0.5)`, 57.9 MMAC | accuracy holds/improves, Liu4K corner_ms still over target; rejected as a speed tier (variant weights not published) |
 | E8 | 5-scale quad sweep, `best` / `vote` consensus | FA .797 -> .813 / .805, gap narrowed by 2.0 pt at 5.3x decode cost; rejected |
+| E9 | codebook-calibrated `logp` score (`p < 1e-3` gate) | extras .99 -> .00 (FA) and 3.28 -> .07 (Liu4K), every re-ranked row correct, but FA hit .797 -> .778 and Liu4K .869 -> .864 (reference scored too); rejected |
 
 Details, row-level attribution and commands are in `docs/experiments.md` (E1, E1.5, E1.6,
-E1.7, E7, E8).
+E1.7, E7, E8, E9).
 
 ## Reproduce
 

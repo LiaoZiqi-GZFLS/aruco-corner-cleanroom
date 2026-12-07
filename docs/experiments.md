@@ -8,10 +8,11 @@ giving .904 / 1.000 / .856 hit with 0.60 / 0.99 / 3.74 extra per image. The hist
 **3.69 / 2.82 / 9.66 ms** against the 2.7 / 2.2 / 5.3 ms target - **NOT ACCEPTED**: FA hit
 and FA extra fail, G+HO is equal, Liu4K leads, and all three latency cells fail (the
 Python/ORT arm misses its targets too). The FA gap is decoder-side (E1, E1.6); the
-candidate fixes tried against it (E1.5 top-4, E8 multi-scale) and the width-0.5 speed tier
-(E7) are all negative. The acceptance table lives in `README.md`; each experiment below is
-self-contained with its own gate, attribution and commands. The spec's E2-E6 rounds were
-not run; the last section states why, and that the score/mass gates were never calibrated.
+candidate fixes tried against it (E1.5 top-4, E8 multi-scale, E9 codebook-calibrated
+score) and the width-0.5 speed tier (E7) are all negative. The acceptance table lives in
+`README.md`; each experiment below is self-contained with its own gate, attribution and
+commands. The spec's E2-E6 rounds were not run; the last section states why, and that the
+score/mass gates were never calibrated.
 
 ## E1: 64px baseline (2026-12-07)
 
@@ -640,7 +641,8 @@ calibrated score. What this eliminates: the race is not an artefact of *this* qu
 wrong sub-pixel sample - sampling it at 5 neighbouring scales recovers 10 of FA's 102 misses
 for E1 and costs 2, so ~8 of 102 is the whole scale-robustness headroom. The remaining FA loss
 needs the score itself made comparable across sizes, which was not tuned here because these
-are the eval sets.
+are the eval sets; E9 measured exactly that lever and found it a precision win at a recall
+cost (the a-priori gate) rather than a net gain.
 
 Cost: the sweep is one decode per scale. On the FA E1 corners, `decode_bench` `decode_p50`
 goes 4.7 -> 24.9 ms (5.3x, 3 reps, steady state after a 7.4 / 39.0 ms first rep) for 5 scales,
@@ -688,6 +690,131 @@ FA E1) is not comparable across arms because the matrix ran while other jobs sha
 the cost claim above is the quiet-host probe and no gate used those numbers. Finally, `vote`
 can keep a row's id while changing its `size`; a consumer that needs `size` calibrated should
 read the winning candidate, not a vote.
+
+## E9: codebook-density calibrated decode score (2026-12-08)
+
+E8 left one lever named and untested: the score itself. `hamming / s^2` is compared across
+marker sizes with no per-size calibration, while the codebooks it searches are wildly
+different in density. `decode_bench` builds four sizes, each as 4 rotations of every id of
+every dictionary of that size: N_4 = 5600 codes over 2^16 patterns, N_5 = 5600 over 2^32,
+N_6 = 6600 over 2^36, N_7 = 5600 over 2^49. A 1-bit 4x4 match (1/16) is therefore a chance
+event - 5600 * 17 / 65536 = 1.45, i.e. more than one such match is expected by chance alone -
+while a 2-bit 6x6 match has p = 6600 * 667 / 2^36 = 6.4e-5. The decoder picked the lowest raw
+score, so on FA the chance 4x4 matches (73 of the 99 extras and part of the cross-size race)
+competed on equal terms with the correct 6x6.
+
+Hypothesis (stated before the runs): scoring a candidate by the union-bound chance of
+matching that well anywhere in its *own* codebook re-ranks the race by size and recovers the
+FA rows the 4x4/5x5 chance matches were displacing.
+
+Implementation (`cpp/decode_bench.cpp`, `cr64/evaluate.py`):
+
+- `--score-mode hamming|logp` (default `hamming`) and `--logp-thr <float>` (default `3.0`).
+- `hamming` is the unchanged arm: score `d / s^2`, lowest wins, accepted at `<= 0.15`.
+- `logp`: for a candidate of size `s` at Hamming distance `d`,
+  `p = N_s * sum_{i=0..d} C(n,i) / 2^n` with `n = s^2` and `N_s` the built codebook count for
+  that size, reported as `score = -log10(p)`; highest score wins, accepted at
+  `score >= logp-thr`. The cumulative binomial sum is built once per size in log space
+  (`lgamma`, log-sum-exp) into a `d -> score` table, so the inner loop stays one lookup; a
+  `log10` per codebook entry instead cost 3x the whole decode.
+- Candidates keep two numbers: the reported `score` and an ordering `rank` (the score under
+  `hamming`, its negation under `logp`), so `--consensus best|vote` and the acceptance gate
+  keep one lowest-is-best rule in both modes.
+- `cr64/evaluate.py --decoder-score-mode / --decoder-logp-thr` forward both flags and record
+  them in `results.json`; the defaults forward `hamming` / `3.0`. `nan`/`inf` thresholds are
+  rejected, since they silently accept nothing and read as a legitimate `hit 0.0` run.
+- The threshold `3.0` is a priori (p < 1e-3), fixed by the brief before any run and not tuned
+  on the eval sets. At the gate, 6x6 accepts up to 3 bits, 5x5 up to 0 bits, 4x4 nothing
+  (its best possible significance, a 0-bit match, is 1.07 decades).
+
+Frozen assets, `--corners-tsv`, top-3, single-scale `best`:
+
+| set | E1 hamming | E1 logp | ref hamming | ref logp |
+|---|---:|---:|---:|---:|
+| fa | 0.797 / 0.99 | 0.778 / 0.00 | 0.904 / 0.60 | **0.906** / 0.01 |
+| gplus_ho | 1.000 / 1.00 | 1.000 / 1.00 | 1.000 / 0.99 | 1.000 / 0.99 |
+| liu4k | 0.869 / 3.28 | 0.864 / 0.07 | 0.856 / 3.74 | 0.855 / 0.25 |
+
+(hit@10 px / extra per image.) The denominator moved with the arm: the logp gate drops the
+4x4/5x5 rows *and* one image's last row on each FA arm, so `n_gt` is 500 (E1) and 501 (ref)
+instead of 502. On the hamming denominator E1 FA is 389/502 = .775, i.e. the loss is 1.1 pt
+larger than the table's .778 shows. `n_gt` is 200 / 950 on the other sets in every cell.
+
+Row-level attribution, comparing the two arms of the same corner set (a "re-ranked" row is a
+quad whose winning candidate changed size/id; "cut" is a hamming hit row the gate rejects):
+
+| arm | set | re-ranked quads | re-ranked -> hit | hit rows cut by the gate | hits |
+|---|---|---:|---:|---:|---|
+| E1 | fa | 5 | 5 (all -> 6x6) | 16 | 400 -> 389 |
+| E1 | liu4k | 11 | 11 (all -> 6x6) | 16 | 826 -> 821 |
+| ref | fa | 5 | 5 (all -> 6x6) | 5 | 454 -> 454 |
+| ref | liu4k | 10 | 8 | 9 | 813 -> 812 |
+
+The decomposition is exact. E1 FA: 499 hamming rows (400 hits, 99 extras) -> 389 logp rows
+(389 hits, 0 extras) = 115 dropped (73 4x4 + 24 5x5 + 2 6x6 extras = 99, plus 16 6x6 hit rows)
++ 5 added (the re-ranked 6x6 winners). E1 Liu4K: 1154 (826 + 328) -> 828 (821 + 7) = 337
+dropped (321 extras + 16 hit rows) + 11 added (all hits). Every cut hit row is a 6x6 match at
+`d = 4` or `5` - distances the hamming gate accepts (0.139, 0.139 against 0.15) and the
+a-priori `p < 1e-3` gate rejects (2.19, 1.39 decades).
+
+So the mechanism is confirmed in the direction the brief predicted: **every** re-ranked row on
+E1 lands on the correct 6x6 (+5 FA, +11 Liu4K), extras collapse (FA 99 -> 0, Liu4K 328 -> 7,
+ref FA 60 -> 1, ref Liu4K 374 -> 25), and no re-ranked row invents a new size confusion. What
+fails is level, not direction: the a-priori gate is *stricter than `hthr` at 6x6*, so 16 FA
+and 16 Liu4K E1 rows that hamming read at `d = 4-5` (p up to 4e-2) are now silent.
+
+Decision gate: adopt only if E1 FA reaches 0.90 or improves >= 5 pt, no set loses > 1 pt hit,
+reference scored under the same rule.
+
+- E1 FA 0.778 (.775 on the common denominator) is **below** the 0.797 control, not 0.90 and
+  not +5 pt -> **gate fails**; the loss clause fails too (FA -1.9 pt, Liu4K -0.5 pt).
+- The reference is not flattered: ref FA 0.904 -> 0.906 (+0.2 pt) and ref Liu4K 0.856 -> 0.855
+  (-0.1 pt), so E1 does not gain relative to the reference; the FA gap widens from 10.8 to
+  12.8 pt and the Liu4K lead narrows from 1.3 to 0.9 pt.
+- The threshold cannot be moved to fit: raising it recovers the 16 cut rows but re-admits the
+  extras, and choosing that level against these sets is exactly the eval-set tuning the brief
+  forbids. Note the 5x5 asymmetry a lower gate would expose: a 0-bit 5x5 match (3.78) already
+  outranks a 6x6 at `d = 4` (2.19), so the score is a *size prior* toward the significant
+  size, not a size-neutral distance - on a set whose GT really is 4x4/5x5 it would re-id
+  correct markers (a clean 4x4 marker with `--logp-thr 0` decodes as a 4-bit 5x5 neighbour in
+  `tests/test_decoder_logp.py`).
+
+Decision: **negative, not adopted.** `hamming` stays the default in `decode_bench` and in
+`evaluate.py`, so every archived number in this file is unchanged. Byte parity was re-checked
+through the evaluator, not only the binary: `runs/e9/ctl_{fa,gplus_ho,liu4k}` and
+`runs/e9_ref/ctl_*` re-run with `--decoder-score-mode hamming` reproduce `runs/e1/*/pred.tsv`
+and `runs/ref_deep/*/pred.tsv` byte for byte (`cmp`, 6/6). What this leaves for anyone
+revisiting it: the ranking is solved (every re-ranked row is correct) and the open question
+is a defensible acceptance level - a likelihood ratio against the *other* sizes, a learned
+calibration on `reg_luma_bc` `valid.csv`, or an explicit size prior from the size head - none
+of which can be fixed by looking at these three eval sets.
+
+Cost: none measurable. With the score tabulated, `decode_p50` for `--score-mode logp` is
+within host noise of `hamming` (min of 5 interleaved reps: FA 5.3 vs 6.7 ms, G+HO 2.66 vs
+2.65 ms, Liu4K 20.5 vs 22.6 ms). The per-arm `dec_ms` in `results.json` (e.g. G+HO 2.99 vs
+9.44) is single-sample noise from a shared host and was not used for the cost claim.
+
+Commands (frozen corners; `runs/` is gitignored and the reference corners stay local):
+
+```
+"C:/Program Files/Microsoft Visual Studio/18/Community/MSBuild/Current/Bin/MSBuild.exe" \
+    cpp/build/cr64_cpp.slnx -p:Configuration=Release -m -v:m
+
+PY=../opt_Aruco/.venv/Scripts/python.exe
+for S in fa gplus_ho liu4k; do
+  for ARM in e1 ref; do
+    if [ $ARM = e1 ]; then IN=runs/e1/$S/corners.tsv; OUT=runs/e9;
+    else IN=runs/ref_deep/$S/corners.tsv; OUT=runs/e9_ref; fi
+    $PY -m cr64.evaluate --set $S --corners-tsv $IN --decoder-topk 3 \
+        --decoder-score-mode logp --decoder-logp-thr 3.0 --out $OUT/$S
+    $PY -m cr64.evaluate --set $S --corners-tsv $IN --decoder-topk 3 \
+        --decoder-score-mode hamming --out $OUT/ctl_$S
+  done
+done
+# byte parity of the hamming control against the archived E1/reference predictions
+cmp runs/e1/$S/pred.tsv runs/e9/ctl_$S/pred.tsv
+cmp runs/ref_deep/$S/pred.tsv runs/e9_ref/ctl_$S/pred.tsv
+```
 
 ## Not run: spec rounds E2-E6 and the gate calibration (2026-12-08)
 

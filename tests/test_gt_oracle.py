@@ -5,6 +5,7 @@ import json
 import sys
 
 import numpy as np
+import pytest
 
 from cr64 import evaluate
 from tools import gt_oracle_tsv
@@ -91,3 +92,41 @@ def test_cli_requires_onnx_without_corners_tsv(monkeypatch, tmp_path):
         assert exc.code == 2
     else:
         raise AssertionError("missing --onnx without --corners-tsv must exit 2")
+
+
+def test_key_overlap_fails_loudly_on_foreign_dataset_root(tmp_path):
+    """A TSV from another dataset root scores 0.0/0.0 silently; it must not."""
+    pred_tsv = tmp_path / "pred.tsv"
+    pred_tsv.write_text(
+        "Z:/elsewhere/a.jpg\t7\t6\t0.0\t0 0\t10 0\t10 10\t0 10\n"
+        "Z:/elsewhere/a.jpg\t8\t6\t0.0\t20 0\t30 0\t30 10\t20 10\n",
+        encoding="utf-8")
+    decoded, unmatched = evaluate._read_decoded(
+        pred_tsv, {str(tmp_path / "a.jpg"): "a.jpg"})
+    assert decoded == {}
+    assert unmatched == ["Z:/elsewhere/a.jpg"]
+    gt = {"a.jpg": [{"marker_id": 7, "corners": _q(0, 0).tolist()}]}
+    with pytest.raises(SystemExit) as exc:
+        evaluate._require_key_overlap(decoded, gt, unmatched)
+    msg = str(exc.value)
+    assert "share no image" in msg
+    assert "1 decoded image path(s) unmatched" in msg
+
+
+def test_key_overlap_passes_and_reports_partial_mismatch(tmp_path, capsys):
+    """One shared image is enough; the leftover unmatched paths are reported."""
+    pred_tsv = tmp_path / "pred.tsv"
+    pred_tsv.write_text(
+        f"{tmp_path / 'a.jpg'}\t7\t6\t0.0\t0 0\t10 0\t10 10\t0 10\n"
+        "Z:/elsewhere/a.jpg\t7\t6\t0.0\t0 0\t10 0\t10 10\t0 10\n",
+        encoding="utf-8")
+    decoded, unmatched = evaluate._read_decoded(
+        pred_tsv, {str(tmp_path / "a.jpg"): "a.jpg"})
+    assert list(decoded) == ["a.jpg"] and unmatched == ["Z:/elsewhere/a.jpg"]
+    gt = {"a.jpg": [{"marker_id": 7, "corners": _q(0, 0).tolist()}]}
+    evaluate._require_key_overlap(decoded, gt, unmatched)
+    err = capsys.readouterr().err
+    assert "1 decoded image path(s) not in the GT" in err
+    # No unmatched paths and a shared key: silent, no exception.
+    evaluate._require_key_overlap(decoded, gt)
+    assert capsys.readouterr().err == ""

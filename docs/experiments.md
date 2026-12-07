@@ -108,20 +108,52 @@ matching):
 | fa | E1 top-4 | 135 extra | 9 extra | 373 hit | - |
 | liu4k | E1 top-3 | 299 extra | 20 extra | 826 hit / 9 extra | - |
 | liu4k | E1 top-4 | 399 extra | 7 extra | 800 hit / 9 extra | - |
+| fa | oracle top-3 | 47 extra | 13 extra | 435 hit | - |
+| fa | oracle top-4 | 85 extra | 6 extra | 411 hit | - |
+| liu4k | oracle top-3 | 58 extra | 4 extra | 879 hit / 1 extra | - |
+| liu4k | oracle top-4 | 93 extra | 2 extra | 855 hit | - |
 
 G+HO is identical in both arms (100 rows at each of 5x5 / 6x6 / 7x7, every one an extra by
 the unannotated-third-marker floor of E1), so no size is displaced there.
 
-Every changed row flipped 6x6 -> 4x4: FA 27 hits and Liu4K 26 hits became extra 4x4 rows,
-and zero wrong ids became hits. In the GT oracle the same flips are 6x6 -> 4x4 only, e.g.
-FA rows that scored 0.083 / 0.111 / 0.139 at 6x6 (3-5 of 36 bits) lose to a 4x4 code at
-1 bit (0.0625), at 2 bits (0.125) or at an exact 0.0. The size head is therefore *not* the
-failure mode: in every changed row it had already ranked the correct 6x6 inside the
-searched top-3 and 6x6 won; the fourth-ranked 4x4 is the one that displaces it. The
-cross-size score `hamming / s^2` is not comparable across sizes because 5600 rotated 4x4
-codes cover ~77% of the 2^16 bit patterns within 1 bit (all within 2 bits), while 6600 6x6
-codes sit on 2^36 patterns with essentially no 2-bit neighbourhood. Top-4 exposes every
-marker to that 4x4 floor.
+The transition is not a pure 6x6 -> 4x4 relabel. The 5x5 bucket nearly empties (E1 24 -> 9
+and 20 -> 7; oracle 13 -> 6 and 4 -> 2) and the number of emitted rows changes, because a
+4x4 code can score under `hthr` for a quad that all three searched sizes rejected. Row
+attribution uses image + rounded quad centroid as the row identity: the corner quads are
+shared between arms and the centroid keys are unique within each arm, so no row is lost or
+merged, and every top-3 row has a top-4 counterpart. Hits are attributed per row with the
+same `quad_dist` rule, so the per-row hit counts can exceed the `score()` totals by the
+handful of double-claims that function resolves greedily:
+
+| arm | rows top-3 -> top-4 | 6x6 hit -> 4x4 extra | 5x5 extra -> 4x4 extra | 6x6 extra -> 4x4 extra | newly emitted 4x4 | extra -> hit |
+|---|---:|---:|---:|---:|---:|---:|
+| E1 fa | 499 -> 517 | 27 | 15 | 2 | 18 | 0 |
+| E1 liu4k | 1154 -> 1215 | 26 | 13 | 0 | 61 | 0 |
+| oracle fa | 495 -> 502 | 24 | 7 | 0 | 7 | 0 |
+| oracle liu4k | 942 -> 950 | 24 | 2 | 1 | 8 | 0 |
+
+The 4x4 growth is the sum of those columns: FA E1 73 -> 135 is 27 + 15 + 2 + 18 = 62,
+Liu4K 299 -> 399 is 26 + 13 + 61 = 100, oracle FA 47 -> 85 is 24 + 7 + 7 = 38, oracle
+Liu4K 58 -> 93 is 24 + 2 + 1 + 8 = 35, with no row dropped and no wrong id promoted to a
+hit. "Newly emitted" means the quad scored >= 0.15 (hthr) for every searched size under
+top-3 but a 4x4 code at <= 2 bits (2/16 = 0.125) pulls it under the threshold under
+top-4; those rows are extras, which is why the extra rate rises without the hit rate
+falling by the same amount. For the FA oracle the seven new rows are exactly the seven GT
+markers that produced no row at all under top-3.
+
+The claim that the size head had already ranked 6x6 inside the searched top-3 and 6x6 won
+holds only for the hit -> extra rows: E1 FA 27 and Liu4K 26, oracle FA 24 and Liu4K 24.
+Those are the markers that had already decoded correctly at 6x6, and the fourth-ranked
+4x4 displaced them - e.g. FA oracle rows scoring 0.083 / 0.111 / 0.139 at 6x6 (3-5 of 36
+bits) lose to a 4x4 code at 1 bit (0.0625), at 2 bits (0.125) or at an exact 0.0. The
+5x5 -> 4x4 rows and the newly emitted rows do not support that statement: there the 6x6
+never won, either a 5x5 candidate did (and lost on score) or nothing decoded. So the size
+head is refuted exactly where it was blamed - the correct 6x6 ids top-4 loses - while the
+remaining 4x4 rows are the same cross-size floor reaching quads top-3 rejected outright.
+That floor is expected: the score `hamming / s^2` is not comparable across sizes because
+5600 rotated 4x4 codes cover ~77% of the 2^16 bit patterns within 1 bit (all within 2
+bits), while 6600 6x6 codes sit on 2^36 patterns with essentially no 2-bit neighbourhood.
+Top-4 exposes every marker to that floor.
 
 The FA oracle cap is thus not a search-width artefact. With perfect corners the decoder
 still misses 67 of 502 FA markers (the 0.867 cap), and the 60 extra rows among them all

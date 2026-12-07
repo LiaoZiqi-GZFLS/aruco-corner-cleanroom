@@ -116,19 +116,55 @@ def _cpp_env():
 
 
 def _read_decoded(pred_tsv, key_of):
-    """decode_bench rows -> ``{image key: [(marker_id, quad)]}``."""
-    decoded = {}
+    """decode_bench rows -> ``({image key: [(marker_id, quad)]}, unmatched)``.
+
+    Rows are ``image \\t id \\t size \\t score \\t "x y" x4`` and ``key_of`` maps
+    this set's resolved image paths to GT keys. Paths outside ``key_of`` (a TSV
+    built under a different dataset root, or a reference corner stage with its
+    own paths) cannot be scored; they are returned as a unique list instead of
+    being dropped silently, so ``_require_key_overlap`` can turn the wiring
+    error into a failure.
+    """
+    decoded, unmatched, seen = {}, [], set()
     for line in Path(pred_tsv).read_text(encoding="utf-8").splitlines():
         p = line.split("\t")
         if len(p) < 8:
             continue
         key = key_of.get(p[0])
         if key is None:
+            if p[0] not in seen:
+                seen.add(p[0])
+                unmatched.append(p[0])
             continue
         decoded.setdefault(key, []).append(
             (int(p[1]), np.array([[float(v) for v in pt.split()]
                                   for pt in p[4:8]], np.float32)))
-    return decoded
+    return decoded, unmatched
+
+
+def _require_key_overlap(preds, gt, unmatched=()):
+    """Fail loudly when the decoded rows and the GT share no image.
+
+    ``_read_decoded`` keys everything through the GT, so a TSV whose image
+    paths do not resolve into this set scores an empty prediction map - hit 0.0
+    and extra 0.0 - which looks like a valid (if terrible) run. Zero overlap is
+    a wiring error, not a result. A partial mismatch is allowed but reported:
+    the unmatched image-path count is printed whenever it is non-zero.
+    """
+    shared = set(preds).intersection(gt)
+    if not shared:
+        detail = (f"{len(unmatched)} decoded image path(s) unmatched, e.g. "
+                  f"{unmatched[0]}" if unmatched else
+                  "the decoder emitted no row for any known image path")
+        raise SystemExit(
+            f"decoded preds share no image with the GT for this set ({detail});"
+            f" was the TSV built under the same dataset root? Unmatched rows "
+            f"are not scored, so this would otherwise report a plausible "
+            f"hit 0.0 / extra 0.0 run.")
+    if unmatched:
+        print(f"warning: {len(unmatched)} decoded image path(s) not in the GT "
+              f"({len(shared)} image(s) matched); e.g. {unmatched[0]}",
+              file=sys.stderr)
 
 
 def _read_times(time_tsv):
@@ -252,7 +288,8 @@ def run_set(set_name, onnx, out_dir, backend="python", tolerance=10.0,
                     "--hthr", "0.15", "--topk", str(int(decoder_topk))],
                    check=True, env=_cpp_env())
     key_of = {str(root / k): k for k in gt}
-    decoded = _read_decoded(pred_tsv, key_of)
+    decoded, unmatched = _read_decoded(pred_tsv, key_of)
+    _require_key_overlap(decoded, gt, unmatched)
 
     m = score(decoded, gt, tolerance)
     dec_map = _read_times(time_tsv)

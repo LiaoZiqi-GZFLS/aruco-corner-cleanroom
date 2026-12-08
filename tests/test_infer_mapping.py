@@ -11,11 +11,12 @@ def test_pixel_center_shift_is_minus_half():
 
 
 def test_map_quad_rect_corners_are_half_pixel_inside_the_crop_block():
-    """A crop over pixels x1..x1+w-1 spans edges x1-0.5 .. x1+w-0.5.
+    """The unit square maps to the pixel-center grid shifted by -0.5.
 
-    The unit square in crop-normalized coordinates is the crop's border, so its
-    corners land on the pixel-center grid shifted by -0.5: the left border of a
-    crop whose first pixel index is 100 is at 99.5, not 100.0.
+    This pins the convention (constant -0.5 on both axes), not which stage owns
+    the half pixel: the crop resize inverse and the decoder's 0..63 destination
+    grid are not separated here or in E14. Read as an example of the convention:
+    the left border of a crop whose first pixel index is 100 maps to 99.5.
     """
     rect = (100, 50, 64, 32)
     q = np.array([[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]], np.float32)

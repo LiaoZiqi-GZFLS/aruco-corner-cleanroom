@@ -21,14 +21,16 @@ from cr64.constants import SIZE
 from cr64.data import crop_window, normalize_crop
 from cr64.decode import decode_heatmaps
 
-# Pixel-center half-pixel correction. The crop is a resize of the pixel block
-# ``x1..x2-1``, whose border grid starts at ``x1 - 0.5`` in image coordinates
-# (OpenCV addresses a pixel by its center at the integer index), while the
-# decoder samples a quad on a fixed 0..63 grid of pixel centers. Mapping with
-# ``x1 + u*W`` skipped the half pixel between those two grids, which put every
-# corner +0.5 px high/right of what the decoder expects; the shift is a
-# coordinate convention, not a corner-accuracy change (E14 measured -0.5 px on
-# the reference model's quads and +8 pt of FA hit from the shift alone).
+# Pixel-center half-pixel correction. What E14 measured is the phase, not the
+# mechanism: a constant -0.5 px translation between this stage's quads and the
+# decoder (no rotation, no scale) bought +8 pt of FA hit, and the reference
+# model's quads sat on the same phase already. Two half-pixel explanations stay
+# unseparated because telling them apart needs the reference model: the resize
+# inverse of the crop (the pixel block ``x1..x2-1`` has a border grid at
+# ``x1 - 0.5`` because OpenCV addresses a pixel by its center at the integer
+# index), or the decoder's fixed 0..63 grid of pixel centers. Mapping with
+# ``x1 + u*W`` put every corner +0.5 px high/right of the decoder's phase; this
+# constant is that pixel-center convention, not a corner-accuracy change.
 PIXEL_CENTER_SHIFT = -0.5
 
 

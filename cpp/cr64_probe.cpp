@@ -432,12 +432,14 @@ int main(int argc, char **argv) {
             const cv::Rect &rc = rects[f.first];
             out << g.image << '\t' << g.detMs << '\t' << ms;
             for (int c = 0; c < 4; ++c) {
-                // Pixel-center convention (E14): the crop is a resize of the
-                // pixel block rc.x..rc.x+rc.width-1, whose border grid starts
-                // at rc.x - 0.5, while the decoder samples quads on a 0..63 grid
-                // of pixel centers. The missing half pixel put every corner
-                // +0.5 px high/right of the decoder's convention (FA .862 ->
-                // .944); this is the same shift as cr64.infer.map_quad.
+                // Pixel-center convention (E14). The measured fact is a
+                // constant half pixel between this stage's quads and the
+                // decoder: shifting by -0.5f raised FA hit .862 -> .944 with no
+                // rotation or scale. Which stage owns it is not measured - the
+                // crop resize inverse (the pixel block rc.x..rc.x+rc.width-1
+                // has a border grid at rc.x - 0.5) and the decoder's 0..63 grid
+                // of pixel centers explain it equally and were not separated.
+                // Same shift as cr64.infer.map_quad.
                 float x = rc.x + f.second[c].x * rc.width - 0.5f;
                 float y = rc.y + f.second[c].y * rc.height - 0.5f;
                 out << '\t' << x << ' ' << y;

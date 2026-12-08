@@ -18,10 +18,14 @@ multi-scale) and the width-0.5 speed
 tier (E7) are negative; the 96 px input A/B (E2) is negative too - 1.0 pt of FA and 2.2 pt
 of Liu4K hit lost for 2.1-2.4x corner cost, so 64 px stays. E9's a-priori gate was negative
 at 3.0 and was adopted at 0.5 in E9b. The fixed-scale sweep (E10) and both width tiers
-re-checked under the adopted rule (E11 for width 0.5, E12 for width 0.4) are negative as well:
-0.5 loses 0.8 pt of FA hit, and 0.4 loses 2.0 pt of FA *and* runs 1.5x slower than 0.5 on
-`cv::dnn` (its 26-channel convs are the slow point of the width lever), so width 1.0 remains
-the only model and no speed tier exists at any measured width. Feeding the md64 size head back
+re-checked under the adopted rule (E11 for width 0.5, E12 for width 0.4) were negative as well:
+0.5 lost 0.8 pt of FA hit on the pre-E14 corners, and 0.4 loses 2.0 pt of FA *and* runs 1.5x
+slower than 0.5 on `cv::dnn` (its 26-channel convs are the slow point of the width lever). E15
+re-scores width 0.5 on the E14 corners, where it reads **.940 / 1.000 / .921** against the
+width-1.0 control's .944 / 1.000 / .920: the accuracy gate holds on all three sets, so width 0.5
+is now **published as a named speed tier** at 1.6-1.9x the width-1.0 corner speed, still over
+the Liu4K latency target (5.73 ms against 5.3). Width 1.0 stays the accuracy default; width 0.4
+stays rejected. Feeding the md64 size head back
 into the score as a prior (E13) is negative too: every weight from 0.5 to 2.0 loses FA and Liu4K
 hit on both arms because the prior can only remove rows the logp ranking already accepted.
 The acceptance table lives in `README.md`; each experiment below is self-contained with its
@@ -289,11 +293,12 @@ precision measured against GT moves FA the wrong way (0.904 ref at 0.89 px, 0.86
 
 **Correction (E14).** The paragraph above tested a *scale* offset and called it a global
 convention offset; the *translation* was never tried. It is there: a -0.5 px shift of the quads
-before decode is worth +8.2 pt FA hit on E1's corners and +4.2 pt even on GT-exact quads, and
-the cause is the missing half pixel of the crop-to-image map. That also explains the pattern
-this section could only describe: the decoder's phase sits 0.5 px from the GT annotation
-convention, so GT-exact quads were not the decoder's optimum and the reference's "less
-accurate" quads were - by accident - on the phase the decoder wants.
+before decode is worth +8.2 pt FA hit on E1's corners and +4.2 pt even on GT-exact quads. The
+half pixel is a pixel-center convention between the crop-to-image map and the decoder; which
+stage owns it (the resize inverse or the decoder's 0..63 destination grid) is not separated
+(see E14). That also explains the pattern this section could only describe: the decoder's phase
+sits 0.5 px from the GT annotation convention, so GT-exact quads were not the decoder's optimum
+and the reference's "less accurate" quads were - by accident - on the phase the decoder wants.
 
 Decision. The same-assets reference is the binding comparison and the old .904 / 1.000 / .835
 is historical. E1 matched the reference on G+HO (1.000) and leads on Liu4K (+1.4 pt hit,
@@ -1219,7 +1224,9 @@ C++ `corner_ms` <= E1 on all sets): **negative.** Speed passes, accuracy fails -
 against .862 is -0.8 pt, reproducing on both backends against the live control - so width 0.5
 is not adopted and the width-1.0 model stays the only model. The FA gap is 4 rows of 500 and
 inside binomial noise, so read it as "not measurably better and nominally worse where the gate
-is tightest", not as proof that a narrow net places corners worse.
+is tightest", not as proof that a narrow net places corners worse. **Superseded by E15:** the
+-0.8 pt FA cell was measured on pre-E14 corners, and on the corrected corners the same export
+reads -0.4 pt (471 vs 473 rows), so width 0.5 was later published as a speed tier.
 
 Commands (both backends plus the same-session control; timing battery interleaves the arms):
 
@@ -1569,11 +1576,18 @@ GT-quad oracle, the decoder's own ceiling at each convention (diagnostic, `corne
 | liu4k | .953 / 0.14 | **.960 / 0.10** |
 
 Two things follow. The decoder's ceiling moves with the same -0.5 px, so the gain is the
-convention, not cr64's accuracy: a hit@10 px score cannot see a 0.5 px translation, and the
-only quantity that changed is the decoded id. And the GT annotations sit on the +0.5 side of
-the decoder's phase - which is exactly why the reference (whose output is already shifted)
-used to beat GT-exact quads .930 vs .908. Median mean-corner distance to the GT annotations
-rises with the shift, as it must:
+convention, not cr64's accuracy: the only quantity that changed is the decoded id. How far a
+half pixel could move hit@10 px *by itself* is countable per set, because a row can only flip
+if its matched distance sits in 9.5-10.5 px: on FA no row is anywhere near that band - the
+largest matched mean-corner distance is 2.21 px post-fix (2.34 px pre-fix) - so none of the 42
+new FA hits can be a translation effect. On Liu4K the band is occupied: 4 rows sit in (9,10] px
+after the fix against 3 before, so on that set the half pixel can move a handful of
+near-boundary rows, and its +.015 is read as convention, not corner accuracy. The conclusion
+survives on both sets because a translation is a *penalty* at worst, and it is bounded: even if
+every Liu4K band row moved with it, 4 rows is less than the 14 hits gained, and FA has none. And
+the GT annotations sit on the +0.5 side of the decoder's phase - which is exactly why the
+reference (whose output is already shifted) used to beat GT-exact quads .930 vs .908. Median
+mean-corner distance to the GT annotations rises with the shift, as it must:
 
 | set | median corner distance to GT, pre-fix | E14 |
 |---|---:|---:|
@@ -1581,31 +1595,52 @@ rises with the shift, as it must:
 | gplus_ho | 0.73 px | 1.12 px |
 | liu4k | 2.26 px | 2.56 px |
 
+The rule behind those medians: every quad in the corner stage's `corners.tsv` (517 / 300 /
+1,215 rows, the stage's own output before the decoder drops any) scored against the *nearest*
+GT quad in its image, folded over the 4 rotations and 2 traversals; it re-measures at
+0.335 / 0.689 (FA), 0.729 / 1.116 (G+HO) and 2.258 / 2.564 (Liu4K) on `runs/e14_before` /
+`runs/e14`. Restricted to the rows the decoder kept *and* matched by id, FA reads
+0.329 / 0.676 px, i.e. 0.33 / 0.68. The E1.6 section's 0.32 px is the pre-fix FA median of this
+same arm under its own row rule there, 0.01 px from the matched-row figure: 0.32 and 0.34 are
+one measurement seen through two row sets, not two results. E15 re-ran both rules to settle it;
+no other number in this section moves.
+
 The reference's quads are unchanged (0.89 px median to GT on FA) and its scores stay
 .930 / 1.000 / .885. After E14 cr64's quads sit a median 0.57 px from the reference's on FA
 (0.97 px before) and 3.02 px on Liu4K (3.28 px before), so the two stages now differ by
 per-marker disagreement instead of a global half pixel.
 
 Timing is unchanged by construction (one constant added per coordinate at output), and the
-measurement cannot resolve a change smaller than the host's load noise:
+measurement cannot resolve a change smaller than the host's load noise. Both columns below are
+loaded-host numbers (70-80% CPU, same session as the accuracy runs); they are not comparable
+with the idle-host E1.7 / E1 figures quoted later. One run per *arm*, cited, so no cell mixes a
+first pass with a repeat:
 
-| set | Python corner_ms pre -> E14 | C++ corner_ms pre -> E14 |
+| set | Python corner_ms pre -> E14 (loaded host) | C++ corner_ms pre -> E14 (loaded host) |
 |---|---:|---:|
-| fa | 25.4 -> 27.3 | 7.6 -> 7.2 |
-| gplus_ho | 16.7 -> 16.0 | 2.8 -> 4.7 |
-| liu4k | 65.1 -> 65.5 | 17.4 -> 17.8 |
+| fa | 25.4 -> 26.9 | 7.6 -> 7.2 |
+| gplus_ho | 16.7 -> 17.1 | 2.8 -> 4.7 |
+| liu4k | 65.1 -> 65.1 | 17.4 -> 17.8 |
 
-Repeated C++ runs in the same session span 4.6-7.9 ms (FA) and 2.9-5.1 ms (G+HO), a spread
-wider than the before/after difference, so the shift adds no measurable work. The host
-was loaded (other applications at 70-80% CPU); the idle-host figures remain the E1 ones,
-21.4 / 12.8 / 50.3 (Python) and 3.69 / 2.82 / 9.66 (C++).
+Sources: pre-fix Python `runs/e14_before_rep`, post-fix Python `runs/e14_py_rep1`, pre-fix C++
+`runs/e14_before_cpp`, post-fix C++ `runs/e14_cpp`. The other Python passes
+(`runs/e14`, `runs/e14_py_rep2`) and the C++ repeats (`runs/e14_cpp_rep1..3`) are within the
+same noise band and are not used to pick a better cell: e.g. E14 Python read 27.3 / 16.0 / 63.7
+in the first pass and 27.0 / 16.7 / 65.5 in rep2, C++ 7.2-7.9 / 4.6-5.1 / 16.7-19.5 across four
+passes. That spread is wider than the before/after difference, so the shift adds no measurable
+work. The host was loaded (other applications at 70-80% CPU); the idle-host figures remain the
+E1 ones, 21.4 / 12.8 / 50.3 (Python, `runs/py`) and 3.69 / 2.82 / 9.66 (C++, `runs/cpp`), and
+only those are used for the acceptance latency row.
 
 Decision gate (brief): adopt if FA hit is >= .90 or improves >= .02 over the pre-fix logp arm,
-no set loses > .005 hit, extras should not rise. **Adopted.** FA .944 (>= .90 and +.082), no
-set loses hit (G+HO equal, Liu4K +.015), extras fall on FA (.19 -> .15), are unchanged on
-G+HO and rise slightly on Liu4K (.54 -> .57, 3 rows for 14 extra hits) - reported rather than
-smoothed. The accuracy acceptance (.904 / 1.000 / .835) is met on all three sets; the corner
-latency gate still fails on all three, so the pipeline stays speed-not-accepted.
+no set loses > .005 hit, extras should not rise. **Adopted, with one gate deviation.** FA .944
+(>= .90 and +.082), no set loses hit (G+HO equal, Liu4K +.015); extras fall on FA (.19 -> .15)
+and are unchanged on G+HO, but Liu4K extras rise .54 -> .57 (+3 rows for 14 extra hits, +0.03
+per image), so the "extras should not rise" clause fails on that set. It is recorded as a
+deviation rather than smoothed: the gate was read as "do not buy hit with extras", and +3 rows
+against +14 hits on one set does not meet that clause literally. The accuracy acceptance
+(.904 / 1.000 / .835) is met on all three sets; the corner latency gate still fails on all
+three, so the pipeline stays speed-not-accepted.
 
 Concerns, stated rather than smoothed:
 
@@ -1625,6 +1660,92 @@ Concerns, stated rather than smoothed:
   repository consumes corner coordinates.
 - **In-sample like the rest.** .944 is measured with the logp level of E9b, itself calibrated
   on these three sets; there is still no held-out evaluation.
+
+## E15: width 0.5 as a named speed tier on the E14 corners (2026-12-10)
+
+E11 left the width-0.5 export one cell short of a speed tier: on the pre-E14 corners it read FA
+.854 against the width-1.0 control's .862 (-0.8 pt) and Liu4K .909 against .905 (+0.4 pt), so
+the joint gate failed on FA. E14 then moved every cr64 arm by the same constant -0.5 px. A fixed
+translation can move rows across the decoder's accept gate, so the width ordering had to be
+re-measured on the corrected corners rather than assumed: E15 re-scores the *existing* export
+`weights/cr64_64_w05.onnx` (`Cr64Net(width=0.5)`, 72,952 parameters, 57.9 MMAC, 295,680 B,
+train `runs/cr64_w05`, best epoch 26) with no retrain, no re-export, no decoder or threshold
+change, against a width-1.0 control in the same session on both backends.
+
+```
+PY=../opt_Aruco/.venv/Scripts/python.exe
+for S in fa gplus_ho liu4k; do
+  $PY -m cr64.evaluate --set $S --onnx weights/cr64_64_w05.onnx --out runs/e15/$S
+  $PY -m cr64.evaluate --set $S --onnx weights/cr64_64_w05.onnx --backend cpp --out runs/e15_cpp/$S
+  $PY -m cr64.evaluate --set $S --onnx weights/cr64_64.onnx --out runs/e15_ctl/$S
+  $PY -m cr64.evaluate --set $S --onnx weights/cr64_64.onnx --backend cpp --out runs/e15_ctl_cpp/$S
+done
+# timing: 5 interleaved probe repetitions per set, both widths, same session
+```
+
+`logp` 0.5, E14 mapping, hit@10 px / extra per image. Both backends agree on hit on all three
+sets; the only backend difference is one Liu4K extra row (0.53 Python / 0.54 C++):
+
+| set | arm | rows | n_gt | hit | extra/img |
+|---|---|---:|---:|---:|---:|
+| fa | width 1.0 (control) | 488 | 501 | .944 | 0.15 |
+| fa | **width 0.5** | 481 | 501 | **.940** | **0.10** |
+| gplus_ho | width 1.0 / 0.5 | 300 / 300 | 200 | 1.000 / 1.000 | 1.00 / 1.00 |
+| liu4k | width 1.0 (control) | 931 | 950 | .920 | 0.57 |
+| liu4k | **width 0.5** | 928 (py) / 929 (cpp) | 950 | **.921** | **0.53 / 0.54** |
+
+Against E11's pre-E14 numbers the E14 shift is worth +8.6 pt FA and +1.2 pt Liu4K on this arm
+(.854 -> .940, .909 -> .921) against +8.2 / +1.5 for the width-1.0 control, i.e. the half pixel
+lands on the narrow net at least as hard as on the wide one - the coordinate convention was
+never a width effect, and E11's FA ordering was partly the pre-E14 phase. Row accounting, width
+0.5 against the contemporaneous width-1.0 arm: FA loses 7 decoded rows, of which 5 were extras
+and 2 hits (471 vs 473 hits); Liu4K loses 2-3 decoded rows but gains a hit (875 vs 874) and
+drops 3-4 extras (53/54 vs 57); G+HO is identical. The corners themselves respond as E11
+measured: width 0.5 emits 518 / 300 / 1,219 quads against 517 / 300 / 1,215 - 4 more Liu4K
+quads, 7 fewer FA decodes - so the difference is the cross-size decoder race resolving
+differently on near-equivalent quads, not a placement regression.
+
+Latency, C++ probe (`corner_ms` = per-image p50, 32 threads, no warmup, `imread` outside the
+timer). The host carried unrelated CPU load for the whole session - 1-12 % around the w05
+passes, 51-61 % around the Liu4K control pass, 69-98 % during the 5-rep battery - so the
+battery is read as a ratio and the absolute cells are the low-load passes:
+
+| set | width 1.0 control | width 0.5 | ratio | 5-rep battery, width 1.0 (min / median) | width 0.5 (min / median) | battery ratio | target |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| fa | 4.19 | **2.53** | 0.60 | 15.68 / 17.62 | 10.79 / 11.36 | 0.64-0.69 | 2.7 |
+| gplus_ho | 3.23 | **1.70** | 0.53 | 9.63 / 12.32 | 7.63 / 8.09 | 0.66-0.79 | 2.2 |
+| liu4k | 10.00 | **5.73** | 0.57 | 24.56 / 33.99 | 16.79 / 20.16 | 0.59-0.68 | 5.3 |
+
+The battery cells are 3.5-4.8x the idle-host E1.7 figures because of that external load (the
+battery itself ran at 69-96 % CPU); they are there to show the arm-to-arm ratio holds when the
+machine is busy, not as absolute timings. The low-load w05 cells agree with E11's quasi-idle
+measurement of the same export (2.23 / 1.85 / 5.84 ms, 7-rep p50 2.48 / 1.94 / 5.99), i.e. the
+E14 shift costs the narrow net nothing. The
+Python/ORT arm is not evidence either way: w05 reads 15.20 / 10.25 / 39.15 ms against 14.23 /
+10.58 / 45.17 on the control, 0-13 % apart, because that arm is engine-overhead dominated (E7).
+
+Gate (brief): publish a named speed tier only if FA >= .904, G+HO = 1.000 and Liu4K >= .835,
+with extras reported and speed reported as measured. **Published.** The accuracy floor is met
+on all three sets in both backends (.940 / 1.000 / .921), and the Liu4K cell is 5.73 ms against
+5.3 - **over by 8 %**, the same verdict as E11 - so the tier is published as a *speed option*
+and the 5.3 ms target is not claimed. Width 1.0 stays the accuracy default (.944 / 1.000 / .920)
+and `weights/cr64_64_w05.pth` (best checkpoint of `runs/cr64_w05`, sha256 62e9f224...2f614f) plus
+the already-exported `weights/cr64_64_w05.onnx` are now tracked, so both tiers can be
+re-evaluated from the repository.
+
+Concerns, stated rather than smoothed:
+
+- **The speed tier does not pass the latency gate.** Its Liu4K cell is 8 % over target on a
+  low-load host; the tier exists to buy 1.6-1.9x for a consumer that can accept 5.7 ms, not to
+  close the acceptance row. Nothing in E15 changes the project status: speed still fails.
+- **FA is 0.4 pt lower on the speed tier** (471 vs 473 of 501 rows) and Liu4K 0.1 pt higher
+  (875 vs 874 of 950). Both are inside binomial noise for these set sizes and neither was tuned
+  to: the tier gate was read on the three acceptance floors, not on beating width 1.0.
+- **The host was loaded by unrelated jobs** for most of the session. Every timing claim above
+  is either a low-load pass (1-12 % CPU) or a ratio against the interleaved control; no absolute
+  number is quoted from the 69-98 % battery.
+- **In-sample, as everything here.** The logp level, the half-pixel convention and now the tier
+  choice were all measured on these three sets.
 
 ## Not run: spec rounds E3-E6 and the gate calibration (2026-12-08)
 

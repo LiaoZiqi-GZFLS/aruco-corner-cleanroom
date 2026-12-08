@@ -70,7 +70,7 @@ da_core：
 
 - 参考 `train_corners.py:76-77`：`EarlyStopping(patience=10, min_delta=1e-4, restore_best_weights=True)`；`ReduceLROnPlateau(patience=5, factor=0.5)`；`epochs=1000`。
 - da_core：`ReduceLROnPlateau(5, 0.5)` 一致；但 1000-run 用了 `--patience 1000`（不早停），与此前 8/10 的短跑也不同。复现时应恢复 `patience=10, min_delta=1e-4`，让参考的早停逻辑生效。
-- 另：本次 1000-run 启动时出现了**两个相同的 `dacore.train` 进程**同时写同一 `state.pt`/log（已全部停掉），所以 epoch 50/100 的观测值不作为证据，只保留代码/对照结论。
+- 另：进程列表里出现两个同命令行 `dacore.train` 是**主进程 + Windows spawn 的 DataLoader worker**（worker 继承命令行），不是两个训练循环；`state.pt`/log 只由主进程写。此前把两者当成重复进程并停掉；epoch 50/100 的观测值是主进程结果，未被第二训练循环污染。
 
 ## 8. 建议的“参考精确复现”实验
 

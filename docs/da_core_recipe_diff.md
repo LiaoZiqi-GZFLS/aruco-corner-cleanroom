@@ -9,7 +9,7 @@
 
 - 参考 `impl/datagen.py:175`：`self.length = ceil(len(self.crops) / self.batch_size)`。
 - 参考 `impl/datagen.py:182-184`：`for i in range(iterator, iterator+batch_size): crop = self.crops[i % self.length]`。
-- 因 `self.length` 是**批次数**（train 103,850/32 → 3,245），不是样本数，每个 epoch 实际只循环前 **3,245** 个样本；valid 同理只取前 **808** 个（25,850/32）。
+- 因 `self.length` 是**批次数**（train 103,850/32 → 3,246），不是样本数，每个 epoch 的 3,246 个 batch、共 103,872 次抽样都落在**前 3,246 个唯一样本**上（每个样本约被抽 32 次）；valid 同理只在前 **808** 个唯一样本上，也是 808 个 batch、25,856 次抽样。
 - da_core：`DaCoreDataset` 使用全部 103,850/25,850，`DataLoader(shuffle=True)` 每 epoch 重新洗牌。
 - 影响：参考的 1000 epoch 是对一个固定随机子集（约 3.1%）重复 1000 次；da_core 是每 epoch 全量。两者不是同一个优化问题，模型选择/正则化完全不同。
 - 待定：官方 `reg_hmap_8.h5` 是否就是用这份代码训练（若是，必须复现这个子集迭代；若作者用修正版，则不应复现 bug）。由于模型名与 `train_corners.py` 的 `-f 8` 路径一致，优先按“复现子集迭代”做对照实验。
@@ -79,14 +79,14 @@ da_core：
 1. 修 U-Net：每个 ConvTranspose 后加 ReLU。
 2. 增加 `--reference-iteration` 模式：
    - 固定一次置换；
-   - 每 epoch 只迭代前 `ceil(N/batch)` 个样本（train 3,245；valid 808）；
+   - 每 epoch 只迭代前 `ceil(N/batch)` 个样本（train 3,246；valid 808）；
    - valid 也走增广；
    - 负采样/顺序与参考一致（不逐 epoch 重洗）。
 3. 阴影按参考数学重写 gradient/lines/circular，perlin 保持 `perlin_numpy`；缓存改为增长式或足够大的池（如 4,096+）。
 4. 训练 1000 epoch，`patience=10, min_delta=1e-4`，batch 32，Adam 1e-3，ReduceLROnPlateau 5/0.5。
 5. 用同一冻结 dets + md64 logp 0.5/hamming 评测；与参考 .930 / 1.000 / .885 对照。
 
-预计耗时：每个 epoch 约 101 步（3,245/32），1000 epoch 约 1–2 小时，可在一次后台长跑内完成，不需要 20 小时。
+预计耗时：每个 epoch 仍是 3,246 步（103,872 次抽样，唯一样本 3,246 个），与全量同量级；参考 EarlyStopping `patience=10` 若在 ~50–60 epoch 停止则约 1–2 小时，若持续改进才会接近 20 小时。
 
 ## 9. 当前结论
 

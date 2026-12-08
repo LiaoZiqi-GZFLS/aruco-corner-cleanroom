@@ -1747,6 +1747,130 @@ Concerns, stated rather than smoothed:
 - **In-sample, as everything here.** The logp level, the half-pixel convention and now the tier
   choice were all measured on these three sets.
 
+## da_core: paper-core reproduction (2026-12-08)
+
+The question is whether an independent clean-room reproduction of the published DeepArUco++
+corner core lands where the same-assets reference lands under the shipped decoder. `dacore/` is
+written from the published facts only (no AGPL code, weights or exports): a 64x64 U-Net with
+four levels of 8/16/32/64 filters, a 128-channel bottleneck, two 3x3 convs + ReLU per level, 2x2
+max-pool down, 3x3 stride-2 transposed-conv up with skip concat, no BatchNorm, and one
+min-max-normalizable sigmoid heatmap shared by all four corners. At those widths it measures
+**540,281 parameters** - the published count exactly - and **50.72 MMAC / 101.4 MFLOP per 64 px
+crop** (hook count; a transposed conv is `in*H*W*out*k^2`, FLOP = 2x MAC). For scale, cr64 E1 is
+289,316 parameters and 227.6 MMAC, so the paper core is parameter-heavier but 4.5x cheaper in
+MACs. Targets are the sum of four isotropic Gaussians with covariance `10*I` at
+`corner*(size-1)`, min-max normalized; the loss is the published weighted MSE
+`mean((t-p)^2 * (9t+1))`. Decode is the published blob path: invert to dark blobs, 60-90 px
+area band, keep the four blobs with the most heatmap mass, take their heatmap-weighted
+centroids, order them, and map with the same `-0.5` px pixel-center convention as E14.
+
+Training used the repo's shared 64 px cache (`cache/reg64`: 103,850 train / 25,850 valid crops
+from the `reg_luma_bc` render), the dataset's quarter-turn + H/V flip geometry and
+brightness/contrast + blur + noise photometric augmentation, Adam at 1e-3, batch 32, a 40-epoch
+cap, early stopping with patience 8 and `min-delta 1e-4` on the un-augmented valid weighted MSE.
+No eval set was touched during training; the valid cache is the only selection signal.
+
+Training curve: 24 epochs (early stop), ~78 s/epoch, ~30 min on one RTX 5070 Ti. Train weighted
+MSE fell 0.01764 (epoch 1) -> 0.00346 (epoch 16) -> 0.00333 (epoch 24); valid fell 0.003346 ->
+0.001746 (epoch 16, **best-by-rule**) -> 0.001772 (epoch 24), every value finite, LR held at
+1e-3 throughout. Epochs 18 (0.001740) and 22 (0.001708) read slightly lower than the selected
+epoch but each improvement was smaller than the 1e-4 min-delta, so the rule kept epoch 16; they
+were **not** re-selected against the eval sets. `best.pth` is the epoch-16 selection, `last.pth`
+the tail.
+
+```
+PY=../opt_Aruco/.venv/Scripts/python.exe
+$PY -m dacore.train --train-cache cache/reg64/train --valid-cache cache/reg64/valid \
+    --epochs 40 --batch-size 32 --lr 1e-3 --workers 4 --patience 8 --out runs/da_core
+for S in fa gplus_ho liu4k; do
+  $PY -m dacore.infer --set $S --ckpt runs/da_core/best.pth --out runs/dacore/$S.tsv
+  $PY -m cr64.evaluate --set $S --corners-tsv runs/dacore/$S.tsv --decoder-topk 3 \
+      --out runs/dacore_eval/$S
+  $PY -m cr64.evaluate --set $S --corners-tsv runs/dacore/$S.tsv --decoder-topk 3 \
+      --decoder-score-mode hamming --out runs/dacore_eval_ham/$S
+done
+```
+
+The corner stage reads each image once, uses the same 0.2 box expansion and crop arithmetic as
+cr64, batches every box of an image through one forward, and emits the usual corners TSV; all
+100 images of each set were processed (`corner_valid_rate` 1.0). The frozen dets are unchanged,
+so `n_gt` is 501 / 200 / 950 (the same denominators as E14). Shipped default, `logp` 0.5,
+top-3, single scale:
+
+| set | arm | n_gt | hit | extra/img |
+|---|---|---:|---:|---:|
+| fa | da_core (paper core) | 501 | .906 | 0.12 |
+| fa | same-assets reference (E1.6) | 501 | .930 | 0.15 |
+| fa | cr64 E14 (the tuned net) | 501 | .944 | 0.15 |
+| gplus_ho | da_core | 200 | 1.000 | 1.00 |
+| gplus_ho | reference | 200 | 1.000 | 0.99 |
+| gplus_ho | cr64 E14 | 200 | 1.000 | 1.00 |
+| liu4k | da_core | 950 | .882 | 0.95 |
+| liu4k | reference | 950 | .885 | 0.90 |
+| liu4k | cr64 E14 | 950 | .920 | 0.57 |
+
+Row attribution for the da_core arm (same `quad_dist` labelling; rows are decoder-kept markers,
+extras broken out by decoded size; the distance column is the median mean-corner distance over
+the hit rows only, a different row rule from E14's stage-wide median and not comparable with
+it):
+
+| set | corner quads | decoded rows | hit rows | extras 4x4/5x5/6x6/7x7 | median matched dist |
+|---|---:|---:|---:|---|---:|
+| fa | 514 | 466 | 454 | 1 / 4 / 7 / 0 | 1.26 px |
+| gplus_ho | 300 | 300 | 200 | 0 / 0 / 100 / 0 | 1.83 px |
+| liu4k | 1228 | 933 | 838 | 8 / 13 / 64 / 10 | 2.80 px |
+
+Deltas against the reference: FA -2.4 pt hit with 0.03 fewer extras, G+HO equal (both 200/200,
+100 vs 99 extras, the unannotated third marker), Liu4K -0.3 pt hit with 0.05 more extras.
+Against cr64 E14 it is -3.8 pt hit on FA (with fewer extras, .12 vs .15) and -3.8 pt on Liu4K
+(0.38 more extras). The corner stage's quad count is not the constraint: it emits 514 / 300 /
+1228 rows against E14's 517 / 300 / 1,215 and the reference's 523 / 300 / 1,252, so the losses
+happen inside the decoder's accept/reject and id race, not at "fewer crops decoded". The
+historical `hamming` control separates the decoder from the corners:
+
+| set | da_core hamming | reference hamming | cr64 E14 hamming |
+|---|---|---|---|
+| fa | .867 / 0.63 | .904 / 0.60 | .914 / 0.55 |
+| gplus_ho | .990 / 1.01 | 1.000 / 0.99 | 1.000 / 1.00 |
+| liu4k | .844 / 3.63 | .856 / 3.74 | .895 / 3.23 |
+
+Under `hamming` the paper core is 3.7 pt below the reference on FA and 1.2 pt below it on
+Liu4K (with fewer Liu4K extras, 3.63 vs 3.74); under the shipped `logp` 0.5 default the FA gap
+narrows to 2.4 pt while Liu4K becomes a near-tie. Both decoders agree that da_core sits below
+the reference on FA, so that gap is not a logp calibration artefact. The E14-era half pixel is
+already applied (`dacore.decode.PIXEL_CENTER_SHIFT`), so the FA shortfall is not that
+convention either.
+
+**Conclusion: the clean-room paper core does not match the reference under the same decoder,
+and it is not close to the tuned cr64 net.** It reproduces the published architecture and
+parameter count and lands at reference level on G+HO (1.000) and within 0.3 pt hit on Liu4K,
+but on FA it is 2.4 pt short (.906 vs .930; 12 fewer hits, 3 fewer extras) under `logp`, and
+3.7 pt short under `hamming`. Against cr64 E14 it loses 3.8 pt on FA and 3.8 pt on Liu4K,
+while tying G+HO and keeping FA extras lower than both other arms. The honest reading is that
+the published recipe as reproduced here buys a paper-scale corner stage, but not the
+reference's FA performance: on the hit rows da_core sits a median 1.26 px from the GT corner
+against cr64's stage-wide 0.69 px, and the same decoder scores both arms, so at least part of
+the FA deficit is corner placement rather than decode. Nothing was tuned on the eval sets and
+no alternative checkpoint was selected against them.
+
+Concerns, stated rather than smoothed:
+
+- **The recipe is approximate.** The paper does not publish every training detail, and this run
+  uses the repo's shared `reg_luma_bc` 64 px cache (itself a luma/brightness-contrast render)
+  with the dataset's own augmentation stacked on top, not a fresh FlyingArUco export. Matching
+  the parameter count is not proof of identity of the published training distribution.
+- **Checkpoint selection is the recipe's.** Epoch 16 was selected by the min-delta rule; epochs
+  18 and 22 have marginally lower valid loss but did not clear the 1e-4 bar. They were not
+  evaluated, to avoid selecting on the eval sets.
+- **Decode differences are not isolated.** `dacore` has no score or mass gate (the published
+  demo's decode has none either), so every four-blob crop reaches the shared decoder, while the
+  cr64 arm drops low-score quads before it. The md64 decoder is the only gate here.
+- **The blob defaults bite.** OpenCV's default `minDistBetweenBlobs = 10` merges corners closer
+  than 10 px in the 64 crop, so very small markers surface as rejected crops, not wrong corners.
+- **Timing is not a result.** The infer stage ran PyTorch on CUDA (corner_ms medians 4.46 /
+  3.96 / 10.54 ms including transfer), so those numbers are not comparable with the ORT/TF CPU
+  corner cells and no latency claim is made; there is no ONNX/C++ export for `dacore` yet.
+
 ## Not run: spec rounds E3-E6 and the gate calibration (2026-12-08)
 
 The spec's stage table (spec §9) lists six rounds: E1 64 px baseline, E2 96 vs 64 px input,

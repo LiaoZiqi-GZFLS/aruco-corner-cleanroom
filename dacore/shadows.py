@@ -7,17 +7,22 @@ that every other component multiplies, and applies it with probability 0.5:
     shadows = rescale(shadows, U(0,2), U(0,2))   # two draws, sorted => [gmin,gmax]
     crop    = clip(crop * shadows[..., None], 0, 1)
 
-Every helper here is an independent implementation from that recipe, written on
-numpy + OpenCV only; ``perlin`` is fractal *value* noise, an honest stand-in for
-the gradient-noise library the reference pulls in, not a port of it. Planes are
-float32 ``[h, w]`` and min-max normalized to ``[0, 1]`` so a component can be
-multiplied without rescaling the others. ``shadow_pattern`` returns a plane in
-``[0, 2]``: a shadow may darken *and* brighten, which is why the crop is only
-clipped after the multiply.
+The ``gradient`` / ``lines`` / ``circular`` helpers are independent
+implementations from that recipe, written on numpy + OpenCV. ``perlin`` is the
+recipe itself: the reference feeds the perlin plane through
+``perlin_numpy.generate_fractal_noise_2d`` (MIT), so this module calls that
+library with the same tile/period arithmetic instead of substituting value
+noise. Planes are float32 ``[h, w]`` and min-max normalized to ``[0, 1]`` so a
+component can be multiplied without rescaling the others. ``shadow_pattern``
+returns a plane in ``[0, 2]``: a shadow may darken *and* brighten, which is why
+the crop is only clipped after the multiply.
 """
+
+import math
 
 import cv2
 import numpy as np
+from perlin_numpy import generate_fractal_noise_2d
 
 
 def _minmax(a):
@@ -93,25 +98,27 @@ def circular(w, h, rng):
     return _minmax((1.0 - d) ** 2)
 
 
-def perlin(w, h, rng, octaves=4, base=4):
-    """Fractal value noise: random grids upsampled bilinearly and summed.
+def perlin(w, h, rng, octaves=4, base=None):
+    """The reference perlin plane: ``generate_fractal_noise_2d``, min-max to [0,1].
 
-    Each octave doubles the grid resolution and halves the amplitude, then the
-    sum is min-max normalized - the standard fractal-noise silhouette, built
-    from numpy/OpenCV rather than a noise library.
+    The library only accepts a tile whose sides are multiples of
+    ``2**(octaves-1)``, so the tile is the lcm of the crop side with that
+    factor; the period counts follow from the tile's shared gcd, which keeps the
+    noise isotropic (one period count per gcd unit on both axes). The tile is
+    cropped back to ``[h, w]`` because the callers' planes are exactly crop
+    sized. No binning: the reference runs the library default ``bins=0``, so the
+    plane is continuous fractal noise. ``base`` is ignored and kept only so old
+    call sites still type-check.
     """
     w, h = int(w), int(h)
-    acc = np.zeros((h, w), np.float32)
-    amp, norm = 1.0, 0.0
-    for o in range(int(octaves)):
-        cell = base * (2 ** o)
-        gh = max(2, int(cell))
-        gw = max(2, int(round(cell * w / max(h, 1))))
-        grid = rng.random((gh + 1, gw + 1)).astype(np.float32)
-        acc += amp * cv2.resize(grid, (w, h), interpolation=cv2.INTER_LINEAR)
-        norm += amp
-        amp *= 0.5
-    return _minmax(acc / max(norm, 1e-6))
+    octaves = int(octaves)
+    factor = 2 ** max(octaves - 1, 0)
+    t_w, t_h = math.lcm(w, factor), math.lcm(h, factor)
+    g = math.gcd(t_w, t_h)
+    res_x, res_y = t_w // g, t_h // g
+    pic = generate_fractal_noise_2d((t_h, t_w), (res_y, res_x), octaves,
+                                    rng=rng)
+    return _minmax(np.asarray(pic[:h, :w], np.float32))
 
 
 def shadow_pattern(w, h, rng):

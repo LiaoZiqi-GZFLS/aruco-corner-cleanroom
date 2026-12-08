@@ -86,3 +86,87 @@ def test_train_is_deterministic_across_runs(tmp_path):
     wb = torch.load(tmp_path / "b/best.pth", map_location="cpu")
     assert wa.keys() == wb.keys()
     assert all(torch.allclose(wa[k], wb[k], rtol=0.0, atol=1e-6) for k in wa)
+
+
+def test_resume_continues_at_the_next_epoch(tmp_path):
+    """One epoch, then ``--resume --epochs 2``: epoch 2 runs, epoch 1 does not.
+
+    This is the bounded-session contract of a ~1000-epoch run: the second
+    process must pick up the optimizer, scheduler, selection and shuffle stream
+    from ``state.pt`` instead of restarting the schedule.
+    """
+    out = tmp_path / "run"
+    _run(tmp_path, out)
+    first = _log(out / "log.jsonl")
+    assert [r["epoch"] for r in first] == [1]
+    assert first[0]["resumed_from"] == 0 and first[0]["amp"] is False
+    assert (out / "state.pt").exists()
+
+    _run(tmp_path, out, "--resume", "--epochs", "2")
+    recs = _log(out / "log.jsonl")
+    # Appended, not rewritten: epoch 1 appears exactly once, epoch 2 follows.
+    assert [r["epoch"] for r in recs] == [1, 2]
+    assert recs[1]["resumed_from"] == 1
+    state = torch.load(out / "state.pt", map_location="cpu")
+    for key in ("model", "optimizer", "scheduler", "epoch", "best",
+                "best_epoch", "generator", "scaler"):
+        assert key in state, key
+    assert state["epoch"] == 2 and state["best_epoch"] >= 1
+    assert state["scaler"] is None  # AMP off, so no scaler state to carry
+
+
+def test_patience_1000_cannot_stop_a_1000_epoch_run(tmp_path):
+    """``--patience 1000`` is the 22-hour run's "no early stop" switch.
+
+    A resumed state can carry ``best_epoch == 0`` before the first selection, so
+    the guard is checked at both ends: with ``best_epoch >= 1`` the earliest
+    stop is epoch 1001, and an unset selection epoch never counts.
+    """
+    from dacore.train import should_early_stop
+
+    for best_epoch in range(1, 1001):
+        for epoch in range(best_epoch, 1001):
+            assert not should_early_stop(epoch, best_epoch, 1000)
+    assert not should_early_stop(1000, 0, 1000)
+    # Still a real early stop for the ordinary recipe.
+    assert should_early_stop(9, 1, 8) and not should_early_stop(8, 1, 8)
+    # The CLI keeps both flags: a 2-epoch run at patience 1000 logs both epochs.
+    out = tmp_path / "run"
+    _run(tmp_path, out, "--patience", "1000", "--epochs", "2")
+    assert [r["epoch"] for r in _log(out / "log.jsonl")] == [1, 2]
+
+
+def test_amp_flag_is_logged_and_stays_fp32_without_cuda(tmp_path):
+    """``--amp`` is a CUDA switch: where CUDA is absent the run stays fp32 and
+    says so in ``config.json``/``log.jsonl`` rather than silently changing the
+    dtype of the recipe."""
+    if torch.cuda.is_available():
+        pytest.skip("this host has CUDA; the fp32 fallback cannot be observed")
+    out = tmp_path / "run"
+    _run(tmp_path, out, "--amp")
+    config = json.loads((out / "config.json").read_text(encoding="utf-8"))
+    assert config["amp"] is True and config["amp_effective"] is False
+    recs = _log(out / "log.jsonl")
+    assert len(recs) == 1 and recs[0]["amp"] is False
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="AMP is CUDA only")
+def test_amp_run_saves_and_restores_the_scaler(tmp_path):
+    """With CUDA, ``--amp`` turns autocast on, the scaler is checkpointed, and
+    ``--resume --amp`` keeps it - so a split AMP run does not restart the loss
+    scale from 65536 mid-schedule."""
+    out = tmp_path / "run"
+    _run(tmp_path, out, "--amp")
+    config = json.loads((out / "config.json").read_text(encoding="utf-8"))
+    assert config["amp"] is True and config["amp_effective"] is True
+    recs = _log(out / "log.jsonl")
+    assert recs[0]["amp"] is True
+    state = torch.load(out / "state.pt", map_location="cpu")
+    assert state["amp"] is True
+    assert state["scaler"] and "scale" in state["scaler"]
+
+    _run(tmp_path, out, "--resume", "--amp", "--epochs", "2")
+    recs = _log(out / "log.jsonl")
+    assert [r["epoch"] for r in recs] == [1, 2]
+    assert recs[1]["amp"] is True and recs[1]["resumed_from"] == 1
+

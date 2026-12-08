@@ -233,6 +233,43 @@ def test_shadow_components_depend_on_the_rng():
         assert not np.array_equal(a, b), name
 
 
+def test_perlin_equals_a_direct_seeded_library_call():
+    """``perlin`` is the library recipe, not a look-alike: same rng, same plane.
+
+    The tile and period counts below are the reference arithmetic, written out
+    here so a change to the module's lcm/gcd path cannot hide behind its own
+    helper.
+    """
+    from math import gcd, lcm
+
+    from perlin_numpy import generate_fractal_noise_2d
+
+    octaves = 4
+    factor = 2 ** (octaves - 1)
+    t_w, t_h = lcm(S, factor), lcm(S, factor)
+    g = gcd(t_w, t_h)
+    pic = generate_fractal_noise_2d((t_h, t_w), (t_h // g, t_w // g), octaves,
+                                    rng=np.random.default_rng(5))
+    pic = pic[:S, :S]
+    ref = (pic - pic.min()) / (pic.max() - pic.min())
+    got = perlin(S, S, np.random.default_rng(5))
+    assert got.shape == (S, S) and got.dtype == np.float32
+    assert np.isfinite(got).all()
+    np.testing.assert_allclose(got, ref.astype(np.float32), rtol=0, atol=1e-6)
+
+
+def test_perlin_crops_odd_and_non_square_tiles_back_to_the_crop():
+    """A crop side the library cannot tile (not a multiple of 2**(octaves-1))
+    still returns exactly that crop, normalized, with the rng consumed once."""
+    for w, h in ((65, 65), (100, 40), (37, 64)):
+        p = perlin(w, h, np.random.default_rng(3))
+        assert p.shape == (h, w) and p.dtype == np.float32
+        assert np.isfinite(p).all()
+        assert float(p.min()) == pytest.approx(0.0, abs=1e-6)
+        assert float(p.max()) == pytest.approx(1.0, abs=1e-6)
+        assert np.unique(p).size > 4
+
+
 def test_shadow_pattern_rescales_into_the_uniform_zero_two_band():
     """gradient x optional lines/perlin/circular, then [gmin,gmax] from U(0,2)^2."""
     seen = []

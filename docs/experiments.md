@@ -1984,10 +1984,11 @@ Concerns, stated rather than smoothed:
   checkpoints were not scored, to avoid selecting on the eval sets.
 - **The FA difference is inside noise, the Liu4K one is marginal.** 5 rows of 500 and 21 rows of
   950 are 0.7 and 2.1 sigma; no significance test is claimed over three sets with one seed each.
-- **The recipe is still approximate.** The perlin component is fractal value noise, not the
-  gradient-noise library the reference uses, and the crops are the shared `reg_luma_bc` cache
-  rather than a fresh FlyingArUco export, so "full augmentation" means the published order and
-  distributions, not bit-identical planes.
+- **The recipe is still approximate.** At E17b the perlin component was fractal value noise, not
+  the gradient-noise library the reference uses (E18a has since replaced it with the exact
+  `perlin_numpy.generate_fractal_noise_2d` recipe, so only the crops below still differ), and the
+  crops are the shared `reg_luma_bc` cache rather than a fresh FlyingArUco export, so "full
+  augmentation" means the published order and distributions, not bit-identical planes.
 - **Timing is not a result.** This run's CUDA corner_ms medians (9.64 / 10.57 / 23.05 ms) are
   2-2.7x the light arm's on the same box and code path - host and GPU state, not a model change -
   so no latency claim is made and none is comparable with the ORT/TF CPU cells.

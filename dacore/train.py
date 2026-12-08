@@ -8,6 +8,13 @@ Early stopping waits ``--patience`` epochs for at least ``--min-delta`` of val
 improvement and then restores the best weights. Torch/numpy and the shuffle
 order are seeded, and the dataset's own augmentation rng is seeded by
 ``(seed, epoch, index)``, so a run replays bit-exactly on the same machine.
+
+Long runs are session-bounded: ``state.pt`` is rewritten after every epoch with
+the model, optimizer, scheduler, selection (``best``/``best_epoch``), the
+DataLoader generator state and, when AMP is on, the gradient scaler, and
+``--resume`` continues from the epoch after the saved one. ``--amp`` adds CUDA
+autocast + ``GradScaler`` around the same hyperparameters; it is refused on CPU,
+where fp32 is already the only path this loop uses.
 """
 
 import argparse
@@ -25,31 +32,60 @@ from dacore.model import DaCoreUNet
 from dacore.targets import weighted_mse
 
 
-def evaluate(model, loader, device):
-    """Mean ``weighted_mse`` over the loader, sample-weighted across batches."""
+def evaluate(model, loader, device, amp=False):
+    """Mean ``weighted_mse`` over the loader, sample-weighted across batches.
+
+    The forward runs under autocast when ``amp`` is on, but the loss itself is
+    always fp32: a squared-error sum is exactly the reduction fp16 cannot carry,
+    and this number drives both model selection and the LR scheduler.
+    """
     model.eval()
     total, n = 0.0, 0
     with torch.no_grad():
         for x, y in loader:
             x, y = x.to(device), y.to(device)
-            total += float(weighted_mse(y, model(x)).item()) * len(x)
+            with torch.autocast(device_type=device.type, enabled=amp):
+                out = model(x)
+            total += float(weighted_mse(y, out.float()).item()) * len(x)
             n += len(x)
     return total / max(n, 1)
 
 
-def train_one_epoch(model, loader, opt, device):
-    """One pass over the train loader; returns the mean batch loss."""
+def train_one_epoch(model, loader, opt, device, scaler=None):
+    """One pass over the train loader; returns the mean batch loss.
+
+    ``scaler`` is the AMP ``GradScaler`` (``None`` = fp32). The unscaled loss is
+    what gets reported, so a run reads the same regardless of AMP.
+    """
     model.train()
     total, steps = 0.0, 0
     for x, y in loader:
         x, y = x.to(device), y.to(device)
-        loss = weighted_mse(y, model(x))
+        with torch.autocast(device_type=device.type, enabled=scaler is not None):
+            out = model(x)
+        loss = weighted_mse(y, out.float())
         opt.zero_grad()
-        loss.backward()
-        opt.step()
+        if scaler is not None:
+            scaler.scale(loss).backward()
+            scaler.step(opt)
+            scaler.update()
+        else:
+            loss.backward()
+            opt.step()
         total += float(loss.item())
         steps += 1
     return total / max(steps, 1)
+
+
+def should_early_stop(epoch, best_epoch, patience):
+    """True once ``epoch`` completed epochs brought no gain since ``best_epoch``.
+
+    The ``best_epoch > 0`` guard is what makes ``--patience 1000`` a no-op for a
+    1000-epoch run: an unset selection epoch must not count as patience spent,
+    and with ``best_epoch >= 1`` the first possible stop is epoch
+    ``best_epoch + patience >= 1001``.
+    """
+    return best_epoch > 0 and epoch - best_epoch >= patience
 
 
 def main() -> None:
@@ -69,17 +105,27 @@ def main() -> None:
     ap.add_argument("--lr-patience", type=int, default=5)
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--limit", type=int, default=0)
+    ap.add_argument("--resume", action="store_true",
+                    help="continue from <out>/state.pt if it exists")
+    ap.add_argument("--amp", action="store_true",
+                    help="CUDA autocast + GradScaler (ignored on CPU)")
     ap.add_argument("--out", default="runs/da_core")
     args = ap.parse_args()
 
     torch.manual_seed(args.seed)
     np.random.seed(args.seed)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    # AMP is a CUDA path only: on CPU autocast would mean bf16, which is a
+    # different recipe, so a stray --amp there trains in fp32 and says so.
+    amp = bool(args.amp) and device.type == "cuda"
+    if args.amp and not amp:
+        print("--amp needs CUDA; training in fp32", flush=True)
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
     # The recipe lives next to the weights, not in shell history.
-    (out / "config.json").write_text(json.dumps(vars(args), indent=2),
-                                     encoding="utf-8")
+    (out / "config.json").write_text(
+        json.dumps({**vars(args), "amp_effective": amp}, indent=2),
+        encoding="utf-8")
 
     train_ds = DaCoreDataset(args.train_cache, augment=True, seed=args.seed,
                              limit=args.limit or None)
@@ -97,26 +143,63 @@ def main() -> None:
     opt = torch.optim.Adam(model.parameters(), lr=args.lr)
     sched = torch.optim.lr_scheduler.ReduceLROnPlateau(
         opt, mode="min", factor=args.lr_factor, patience=args.lr_patience)
+    scaler = torch.amp.GradScaler(device.type, enabled=True) if amp else None
+
+    # Resume point: everything the next session needs to continue the same run,
+    # including the shuffle stream, so a split run matches an uninterrupted one
+    # up to float32 reduction order.
+    state_path = out / "state.pt"
+    start_epoch, best, best_epoch = 0, math.inf, 0
+    if args.resume and state_path.exists():
+        state = torch.load(state_path, map_location=device)
+        model.load_state_dict(state["model"])
+        opt.load_state_dict(state["optimizer"])
+        sched.load_state_dict(state["scheduler"])
+        start_epoch = int(state["epoch"])
+        best = float(state["best"])
+        best_epoch = int(state["best_epoch"])
+        gen.set_state(state["generator"].cpu())
+        if scaler is not None and state.get("scaler") is not None:
+            scaler.load_state_dict(state["scaler"])
+        if bool(state.get("amp", False)) != amp:
+            print(f"resume: state was amp={bool(state.get('amp', False))}, "
+                  f"this session runs amp={amp}", flush=True)
+        print(f"resumed from {state_path} at epoch {start_epoch} "
+              f"(best {best:.6f} at epoch {best_epoch}, amp={amp})",
+              flush=True)
+    elif args.resume:
+        print(f"--resume: {state_path} not found, starting at epoch 1",
+              flush=True)
 
     log_path = out / "log.jsonl"
-    best, best_epoch = math.inf, 0
-    for epoch in range(args.epochs):
+    for epoch in range(start_epoch, args.epochs):
         train_ds.set_epoch(epoch)
-        train_loss = train_one_epoch(model, train_loader, opt, device)
-        val_loss = evaluate(model, valid_loader, device)
+        train_loss = train_one_epoch(model, train_loader, opt, device, scaler)
+        val_loss = evaluate(model, valid_loader, device, amp)
         lr = float(opt.param_groups[0]["lr"])
         sched.step(val_loss)
         rec = {"epoch": epoch + 1, "train_loss": train_loss,
-               "val_loss": val_loss, "lr": lr,
+               "val_loss": val_loss, "lr": lr, "amp": amp,
+               "resumed_from": start_epoch,
                "time": time.strftime("%H:%M:%S")}
         with open(log_path, "a", encoding="utf-8") as f:
             f.write(json.dumps(rec) + "\n")
         print(json.dumps(rec), flush=True)
         torch.save(model.state_dict(), out / "last.pth")
-        if val_loss < best - args.min_delta:
+        improved = val_loss < best - args.min_delta
+        if improved:
             best, best_epoch = val_loss, epoch + 1
             torch.save(model.state_dict(), out / "best.pth")
-        elif epoch + 1 - best_epoch >= args.patience:
+        torch.save({"model": model.state_dict(),
+                    "optimizer": opt.state_dict(),
+                    "scheduler": sched.state_dict(),
+                    "epoch": epoch + 1, "best": best,
+                    "best_epoch": best_epoch, "generator": gen.get_state(),
+                    "amp": amp,
+                    "scaler": scaler.state_dict() if scaler else None},
+                   state_path)
+        if not improved and should_early_stop(epoch + 1, best_epoch,
+                                              args.patience):
             print(f"early stop at epoch {epoch + 1}: best {best:.6f} "
                   f"at epoch {best_epoch}", flush=True)
             break

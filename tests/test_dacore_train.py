@@ -26,15 +26,15 @@ def _tiny_cache(root: Path, n=8, seed=0):
     np.save(root / "labels.npy", np.tile(CORNERS, (n, 1, 1)))
 
 
-def _run(tmp_path, out, *extra):
+def _run(tmp_path, out, *extra, n=8, limit=8):
     tr, va = tmp_path / "tr", tmp_path / "va"
     if not (tr / "images.npy").exists():
-        _tiny_cache(tr)
-        _tiny_cache(va, seed=1)
+        _tiny_cache(tr, n=n)
+        _tiny_cache(va, n=n, seed=1)
     cmd = [sys.executable, "-m", "dacore.train",
            "--train-cache", str(tr), "--valid-cache", str(va),
            "--epochs", "1", "--batch-size", "4", "--workers", "0",
-           "--limit", "8", "--out", str(out), *extra]
+           "--limit", str(limit), "--out", str(out), *extra]
     subprocess.run(cmd, check=True, cwd=Path(__file__).resolve().parents[1])
 
 
@@ -169,4 +169,63 @@ def test_amp_run_saves_and_restores_the_scaler(tmp_path):
     recs = _log(out / "log.jsonl")
     assert [r["epoch"] for r in recs] == [1, 2]
     assert recs[1]["amp"] is True and recs[1]["resumed_from"] == 1
+
+
+def test_reference_iteration_smoke_train(tmp_path):
+    """``--reference-iteration --epochs 1 --limit 64`` runs and records the mode."""
+    out = tmp_path / "run"
+    _run(tmp_path, out, "--reference-iteration", "--epochs", "1",
+         "--limit", "64", n=64, limit=64)
+    config = json.loads((out / "config.json").read_text(encoding="utf-8"))
+    assert config["reference_iteration"] is True
+    assert config["iteration"] == "reference" and config["limit"] == 64
+    recs = _log(out / "log.jsonl")
+    assert len(recs) == 1 and recs[0]["iteration"] == "reference"
+    assert np.isfinite(recs[0]["train_loss"]) and np.isfinite(recs[0]["val_loss"])
+    assert recs[0]["train_loss"] > 0.0 and recs[0]["val_loss"] > 0.0
+    for name in ("best.pth", "last.pth", "state.pt"):
+        assert (out / name).exists(), name
+
+
+def test_reference_iteration_wires_augmented_valid_and_no_shuffle(tmp_path):
+    """Reference mode: valid is augmented off seed+1, both loaders are sequential.
+
+    ``--limit`` must also be spent on the pool before ``ceil(N/batch)``, so a
+    limit of 10 at batch 4 gives 3 unique crops (12 draws), not 5 (20 draws).
+    """
+    from types import SimpleNamespace
+
+    from dacore.data import DaCoreDataset, ReferenceDrawDataset
+    from dacore.train import build_datasets, build_loaders
+
+    tr, va = tmp_path / "tr", tmp_path / "va"
+    _tiny_cache(tr, n=20)
+    _tiny_cache(va, n=20, seed=1)
+    args = SimpleNamespace(reference_iteration=True, train_cache=str(tr),
+                           valid_cache=str(va), batch_size=4, seed=7,
+                           limit=10, workers=0)
+    train_ds, valid_ds = build_datasets(args)
+    assert isinstance(train_ds, ReferenceDrawDataset)
+    assert isinstance(valid_ds, ReferenceDrawDataset)
+    assert train_ds.augment is True and valid_ds.augment is True
+    assert train_ds.seed == 7 and valid_ds.seed == 8  # reference valid: seed+1
+    assert train_ds.n == 10 and train_ds.length == 3 and len(train_ds) == 12
+    assert valid_ds.length == 3 and len(valid_ds) == 12
+
+    train_loader, valid_loader, _ = build_loaders(train_ds, valid_ds, args)
+    for loader in (train_loader, valid_loader):
+        assert isinstance(loader.sampler, torch.utils.data.SequentialSampler)
+        assert loader.drop_last is False and loader.batch_size == 4
+    assert len(train_loader) == 3  # every draw kept, drop_last=False
+    assert list(train_loader.sampler) == list(range(12))
+    # The draw order is the dataset's fixed one, not a fresh permutation.
+    np.testing.assert_array_equal(train_ds.order,
+                                  np.random.default_rng(7).permutation(10))
+
+    args.reference_iteration = False
+    train_ds, valid_ds = build_datasets(args)
+    assert isinstance(train_ds, DaCoreDataset)
+    assert isinstance(valid_ds, DaCoreDataset) and valid_ds.augment is False
+    loader, _, _ = build_loaders(train_ds, valid_ds, args)
+    assert isinstance(loader.sampler, torch.utils.data.RandomSampler)
 

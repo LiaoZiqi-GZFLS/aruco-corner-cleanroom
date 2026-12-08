@@ -22,8 +22,17 @@ color augmentations. The shadow planes come from a pool built once from a
 seeded rng; the per-item rng is seeded by ``(seed, epoch, index)``, so one epoch
 replays identically and ``set_epoch`` is all a trainer needs to refresh the
 stream. The validation path is min-max only.
+
+``ReferenceDrawDataset`` is the published *draw schedule* around the same
+per-crop path: the trainer builds ``ceil(N / batch_size)`` batches per epoch and
+indexes ``crops[i % ceil(N / batch_size)]``, so one epoch touches only the first
+``ceil(N / batch_size)`` entries of a permutation drawn once at init and samples
+each of them ``batch_size`` times. There is no per-epoch reshuffle; the per-draw
+rng is keyed by ``(seed, epoch, draw)``, so the copies differ from each other
+while one epoch replays exactly.
 """
 
+import math
 from pathlib import Path
 
 import cv2
@@ -56,6 +65,27 @@ def minmax_crop(img):
     x = np.asarray(img).astype(np.float32)
     lo, hi = float(x.min()), float(x.max())
     return (x - lo) / max(hi - lo, 1e-6)
+
+
+def shadow_pool(size, seed, count=SHADOW_POOL):
+    """``count`` shadow planes drawn from a stream derived from ``seed``.
+
+    The stream is disjoint from any per-item ``(seed, epoch, draw)`` stream, so
+    the pool is identical in every worker and process of a run.
+    """
+    rng = np.random.default_rng((int(seed) * 2654435761 + 12345) % (2 ** 32))
+    return np.stack([shadow_pattern(size, size, rng)
+                     for _ in range(int(count))]).astype(np.float32)
+
+
+def item_rng(seed, epoch, draw):
+    """The augmentation stream of one draw: ``(seed, epoch, draw)`` hashed.
+
+    A tuple seed goes through numpy's ``SeedSequence``, so two different
+    ``(epoch, draw)`` pairs cannot collide the way a linear mix of the three
+    integers can (``100003 * 1`` equals a plain draw index of the same size).
+    """
+    return np.random.default_rng([int(seed), int(epoch), int(draw)])
 
 
 def augment_geometry(img, corners, rng):
@@ -99,8 +129,34 @@ def augment_photometric(img, rng):
     return img
 
 
+def sample(img, corners, size, rng=None, shadows=None):
+    """One cached crop -> ``(x[3,S,S], target[1,S,S])``.
+
+    ``rng=None`` is the clean path: min-max only. Otherwise the order is
+    min-max, geometry, then a shadow plane from ``shadows`` with probability
+    0.5, clipped to ``[0,1]``; the target is rebuilt from the moved corners.
+    """
+    corners = np.asarray(corners, np.float32).reshape(4, 2).copy()
+    if img.shape[0] != size or img.shape[1] != size:
+        img = cv2.resize(img, (size, size), interpolation=cv2.INTER_LINEAR)
+    x = minmax_crop(img)
+    if rng is not None:
+        x, corners = augment_geometry(x, corners, rng)
+        if shadows is not None:
+            pattern = shadows[int(rng.integers(0, len(shadows)))]
+            x = augment_shadow(x, rng, pattern)
+        x = np.clip(x, 0.0, 1.0)
+    y = corner_targets(corners, size)  # already a float32 tensor
+    return (torch.from_numpy(np.ascontiguousarray(x.transpose(2, 0, 1))).float(),
+            y)
+
+
 class DaCoreDataset(Dataset):
-    """Memmap-backed 64x64 crop cache -> ``(x[3,S,S], target[1,S,S])`` tensors."""
+    """Memmap-backed 64x64 crop cache -> ``(x[3,S,S], target[1,S,S])`` tensors.
+
+    One item per cached crop, visited once per epoch. The trainer decides the
+    visiting order; ``set_epoch`` only refreshes the augmentation stream.
+    """
 
     def __init__(self, cache_dir, size=SIZE, augment=False, seed=0, limit=None):
         self.dir = Path(cache_dir)
@@ -114,16 +170,7 @@ class DaCoreDataset(Dataset):
         self.augment = bool(augment)
         self.seed = int(seed)
         self.epoch = 0
-        # Augmented datasets pre-draw their shadow planes from their own stream,
-        # derived from the seed but disjoint from the per-item ``(seed, epoch,
-        # index)`` stream, so the pool is identical in every worker and process.
-        self.shadows = None
-        if self.augment:
-            pool_rng = np.random.default_rng(
-                (self.seed * 2654435761 + 12345) % (2 ** 32))
-            self.shadows = np.stack(
-                [shadow_pattern(self.size, self.size, pool_rng)
-                 for _ in range(SHADOW_POOL)]).astype(np.float32)
+        self.shadows = shadow_pool(self.size, self.seed) if self.augment else None
         if limit:
             self.images = self.images[:limit]
             self.labels = self.labels[:limit]
@@ -136,19 +183,62 @@ class DaCoreDataset(Dataset):
 
     def __getitem__(self, idx):
         img = np.asarray(self.images[idx]).copy()
-        corners = np.asarray(self.labels[idx], np.float32).reshape(4, 2).copy()
-        if img.shape[0] != self.size or img.shape[1] != self.size:
-            img = cv2.resize(img, (self.size, self.size),
-                             interpolation=cv2.INTER_LINEAR)
-        x = minmax_crop(img)
-        if self.augment:
-            rng = np.random.default_rng(
-                (self.seed * 1000003 + self.epoch * 100003 + idx) % (2 ** 32))
-            x, corners = augment_geometry(x, corners, rng)
-            if self.shadows is not None:
-                pattern = self.shadows[int(rng.integers(0, len(self.shadows)))]
-                x = augment_shadow(x, rng, pattern)
-            x = np.clip(x, 0.0, 1.0)
-        y = corner_targets(corners, self.size)  # already a float32 tensor
-        return (torch.from_numpy(np.ascontiguousarray(x.transpose(2, 0, 1))).float(),
-                y)
+        rng = item_rng(self.seed, self.epoch, idx) if self.augment else None
+        return sample(img, self.labels[idx], self.size, rng, self.shadows)
+
+
+class ReferenceDrawDataset(Dataset):
+    """The published draw schedule: ``L = ceil(N/B)`` crops re-drawn ``B`` times.
+
+    The reference generator reports ``ceil(N/B)`` batches and indexes
+    ``crops[i % ceil(N/B)]``, so an epoch only ever sees the first ``L`` entries
+    of a permutation drawn once at init, each sampled ``B`` times, and the order
+    never changes between epochs. Item ``draw`` therefore reads cache row
+    ``order[draw % L]``; its augmentation stream is keyed by
+    ``(seed, epoch, draw)``, so the ``B`` copies of one crop are augmented
+    independently while a replayed epoch is exact. The same class drives valid
+    in reference mode (augmented, same schedule, ``seed + 1``).
+    """
+
+    def __init__(self, cache_dir, batch_size, augment=True, seed=0, epoch=0,
+                 size=SIZE, limit=None):
+        self.dir = Path(cache_dir)
+        self.images = np.load(self.dir / "images.npy", mmap_mode="r")
+        self.labels = np.load(self.dir / "labels.npy")
+        if len(self.images) != len(self.labels):
+            raise ValueError(
+                f"cache mismatch: {len(self.images)} images vs "
+                f"{len(self.labels)} labels")
+        # ``--limit`` truncates the pool before L, exactly as the reference sees
+        # whatever dataset it was handed.
+        if limit:
+            self.images = self.images[:limit]
+            self.labels = self.labels[:limit]
+        self.size = int(size)
+        self.batch_size = int(batch_size)
+        self.augment = bool(augment)
+        self.seed = int(seed)
+        self.epoch = int(epoch)
+        self.n = len(self.labels)
+        self.length = math.ceil(self.n / self.batch_size)
+        # Drawn once: the reference shuffles at init and never again, so the
+        # epoch here changes augmentation only, never the crop order.
+        self.order = np.random.default_rng(self.seed).permutation(self.n)
+        self.unique = self.order[:self.length]
+        self.shadows = shadow_pool(self.size, self.seed) if self.augment else None
+
+    def __len__(self):
+        return self.length * self.batch_size
+
+    def set_epoch(self, epoch):
+        self.epoch = int(epoch)
+
+    def cache_index(self, draw):
+        """Cache row behind item ``draw``: the reference's ``i % L``."""
+        return int(self.order[int(draw) % self.length])
+
+    def __getitem__(self, draw):
+        idx = self.cache_index(draw)
+        img = np.asarray(self.images[idx]).copy()
+        rng = item_rng(self.seed, self.epoch, draw) if self.augment else None
+        return sample(img, self.labels[idx], self.size, rng, self.shadows)

@@ -1,13 +1,19 @@
 """Training loop for ``DaCoreUNet``: Adam + ReduceLROnPlateau on val weighted MSE.
 
-Model selection is the published one: after each epoch the un-augmented valid
-cache is scored by ``weighted_mse`` against the summed-Gaussian target, and the
-epoch that lowers it is written to ``best.pth``. Augmentation runs only in the
-train cache, so the validation metric never sees the geometry/shadow path.
-Early stopping waits ``--patience`` epochs for at least ``--min-delta`` of val
-improvement and then restores the best weights. Torch/numpy and the shuffle
-order are seeded, and the dataset's own augmentation rng is seeded by
-``(seed, epoch, index)``, so a run replays bit-exactly on the same machine.
+Model selection is the published one: after each epoch the valid cache is scored
+by ``weighted_mse`` against the summed-Gaussian target, and the epoch that
+lowers it is written to ``best.pth``. By default the valid cache is clean, so
+the selection metric never sees the geometry/shadow path. Early stopping waits
+``--patience`` epochs for at least ``--min-delta`` of val improvement and then
+restores the best weights. Torch/numpy and the shuffle order are seeded, and the
+dataset's own augmentation rng is seeded by ``(seed, epoch, draw)``, so a run
+replays bit-exactly on the same machine.
+
+``--reference-iteration`` switches both datasets to the published draw schedule
+(``dacore.data.ReferenceDrawDataset``): a permutation drawn once, only the first
+``ceil(N/batch)`` crops sampled each epoch, no reshuffle, and an *augmented*
+valid set with ``seed + 1`` - that is what the reference generator does, so the
+selection metric is the noisier one the paper's trainer watched.
 
 Long runs are session-bounded: ``state.pt`` is rewritten after every epoch with
 the model, optimizer, scheduler, selection (``best``/``best_epoch``), the
@@ -27,7 +33,7 @@ import numpy as np
 import torch
 from torch.utils.data import DataLoader
 
-from dacore.data import DaCoreDataset
+from dacore.data import DaCoreDataset, ReferenceDrawDataset
 from dacore.model import DaCoreUNet
 from dacore.targets import weighted_mse
 
@@ -88,6 +94,52 @@ def should_early_stop(epoch, best_epoch, patience):
     return best_epoch > 0 and epoch - best_epoch >= patience
 
 
+def iteration_mode(reference_iteration):
+    """Name of the data schedule, recorded in ``config.json`` and every log line."""
+    return "reference" if reference_iteration else "epoch-shuffle"
+
+
+def build_datasets(args):
+    """``(train_ds, valid_ds)`` for the selected draw schedule.
+
+    The default path is one item per crop, shuffled every epoch, with a clean
+    valid cache. ``--reference-iteration`` instead uses the published schedule:
+    a permutation drawn once, ``ceil(N/batch)`` unique crops per epoch sampled
+    ``batch`` times each, no reshuffle, and a valid set that is augmented off the
+    same fixed schedule with ``seed + 1`` (the reference passes ``augment=True``
+    to both generators). ``--limit`` is handed to the datasets so it trims the
+    pool *before* ``ceil(N/batch)`` is computed.
+    """
+    limit = args.limit or None
+    if args.reference_iteration:
+        train_ds = ReferenceDrawDataset(args.train_cache, args.batch_size,
+                                        augment=True, seed=args.seed,
+                                        limit=limit)
+        valid_ds = ReferenceDrawDataset(args.valid_cache, args.batch_size,
+                                        augment=True, seed=args.seed + 1,
+                                        limit=limit)
+        return train_ds, valid_ds
+    return (DaCoreDataset(args.train_cache, augment=True, seed=args.seed,
+                          limit=limit),
+            DaCoreDataset(args.valid_cache, augment=False, limit=limit))
+
+
+def build_loaders(train_ds, valid_ds, args):
+    """``(train_loader, valid_loader, generator)``; the generator seeds the shuffle.
+
+    Reference iteration turns the shuffle off: the dataset already carries the
+    draw order, and re-shuffling would break the fixed permutation.
+    """
+    gen = torch.Generator().manual_seed(args.seed)
+    train_loader = DataLoader(train_ds, batch_size=args.batch_size,
+                              shuffle=not args.reference_iteration,
+                              drop_last=False, num_workers=args.workers,
+                              pin_memory=True, generator=gen)
+    valid_loader = DataLoader(valid_ds, batch_size=args.batch_size,
+                              shuffle=False, drop_last=False, num_workers=0)
+    return train_loader, valid_loader, gen
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--train-cache", default="cache/reg64/train")
@@ -105,6 +157,9 @@ def main() -> None:
     ap.add_argument("--lr-patience", type=int, default=5)
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--limit", type=int, default=0)
+    ap.add_argument("--reference-iteration", action="store_true",
+                    help="published draw schedule: ceil(N/batch) unique crops "
+                         "per epoch, no reshuffle, augmented valid")
     ap.add_argument("--resume", action="store_true",
                     help="continue from <out>/state.pt if it exists")
     ap.add_argument("--amp", action="store_true",
@@ -122,22 +177,17 @@ def main() -> None:
         print("--amp needs CUDA; training in fp32", flush=True)
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
+    mode = iteration_mode(args.reference_iteration)
     # The recipe lives next to the weights, not in shell history.
     (out / "config.json").write_text(
-        json.dumps({**vars(args), "amp_effective": amp}, indent=2),
+        json.dumps({**vars(args), "amp_effective": amp, "iteration": mode},
+                   indent=2),
         encoding="utf-8")
 
-    train_ds = DaCoreDataset(args.train_cache, augment=True, seed=args.seed,
-                             limit=args.limit or None)
-    valid_ds = DaCoreDataset(args.valid_cache, augment=False,
-                             limit=args.limit or None)
-    # Seeded generator so the shuffle order (not just the augmentation) replays.
-    gen = torch.Generator().manual_seed(args.seed)
-    train_loader = DataLoader(train_ds, batch_size=args.batch_size,
-                              shuffle=True, num_workers=args.workers,
-                              pin_memory=True, generator=gen)
-    valid_loader = DataLoader(valid_ds, batch_size=args.batch_size,
-                              shuffle=False, num_workers=0)
+    train_ds, valid_ds = build_datasets(args)
+    train_loader, valid_loader, gen = build_loaders(train_ds, valid_ds, args)
+    print(f"iteration={mode} train={len(train_ds)} valid={len(valid_ds)} "
+          f"batches={len(train_loader)}", flush=True)
 
     model = DaCoreUNet().to(device)
     opt = torch.optim.Adam(model.parameters(), lr=args.lr)
@@ -174,13 +224,16 @@ def main() -> None:
     log_path = out / "log.jsonl"
     for epoch in range(start_epoch, args.epochs):
         train_ds.set_epoch(epoch)
+        # Both schedules key their augmentation on the epoch; the reference one
+        # also augments valid, so it has to advance in step with train.
+        valid_ds.set_epoch(epoch)
         train_loss = train_one_epoch(model, train_loader, opt, device, scaler)
         val_loss = evaluate(model, valid_loader, device, amp)
         lr = float(opt.param_groups[0]["lr"])
         sched.step(val_loss)
         rec = {"epoch": epoch + 1, "train_loss": train_loss,
                "val_loss": val_loss, "lr": lr, "amp": amp,
-               "resumed_from": start_epoch,
+               "iteration": mode, "resumed_from": start_epoch,
                "time": time.strftime("%H:%M:%S")}
         with open(log_path, "a", encoding="utf-8") as f:
             f.write(json.dumps(rec) + "\n")

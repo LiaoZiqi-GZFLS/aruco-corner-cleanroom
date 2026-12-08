@@ -15,7 +15,8 @@ import pytest
 import torch
 import torch.nn as nn
 
-from dacore.data import DaCoreDataset, augment_geometry, augment_photometric
+from dacore.data import (DaCoreDataset, ReferenceDrawDataset, augment_geometry,
+                         augment_photometric)
 from dacore.decode import (_blob_params, _detect_blobs, heatmap_to_corners,
                            map_quad, order_corners)
 from dacore.model import DaCoreUNet
@@ -70,6 +71,53 @@ def test_model_is_unet_with_four_levels_and_no_norm_layers():
     norm = (nn.BatchNorm1d, nn.BatchNorm2d, nn.InstanceNorm2d, nn.GroupNorm,
             nn.LayerNorm, nn.LocalResponseNorm)
     assert not any(isinstance(m, norm) for m in mods)
+
+
+def test_every_upsample_conv_is_followed_by_a_relu():
+    """``unet_upsample`` declares ``activation='relu'`` on the transposed conv.
+
+    The ReLU must sit between the upsample and the skip concat (the reference
+    chain is upsample -> ReLU -> concat), it must be a real ReLU, and - because
+    it carries no parameters - the ``upN.weight`` keys must not move, or every
+    checkpoint from before the fix would stop loading.
+    """
+    net = DaCoreUNet().eval()
+    assert sum(p.numel() for p in net.parameters()) == 540_281
+    sd = net.state_dict()
+    for name in ("up4", "up3", "up2", "up1"):
+        assert f"{name}.weight" in sd and f"{name}.bias" in sd, name
+
+    trace = []
+    captured = {}
+    handles = [
+        m.register_forward_hook(
+            lambda mod, inp, out, n=name: trace.append(n))
+        for name, m in net.named_modules()
+        if isinstance(m, (nn.ConvTranspose2d, nn.ReLU))]
+    handles.append(net.dec4.register_forward_pre_hook(
+        lambda mod, inp: captured.setdefault("dec4", inp[0].detach().clone())))
+    try:
+        with torch.no_grad():
+            net(torch.zeros(1, 3, S, S))
+    finally:
+        for h in handles:
+            h.remove()
+    for level in (4, 3, 2, 1):
+        i = trace.index(f"up{level}")
+        assert trace[i + 1] == f"relu{level}", trace[i:i + 3]
+
+    # A real ReLU, not some other activation wearing the name.
+    t = torch.tensor([-2.0, -0.5, 0.0, 0.5, 2.0])
+    for level in (4, 3, 2, 1):
+        act = getattr(net, f"relu{level}")
+        assert isinstance(act, nn.ReLU)
+        assert torch.equal(act(t), torch.clamp(t, min=0.0))
+
+    # The concat into dec4 receives the *activated* upsample: 128 channels,
+    # the first 64 (c4) all non-negative.
+    cat = captured["dec4"]
+    assert cat.shape[1] == 128
+    assert float(cat[:, :64].min()) >= 0.0
 
 
 # ---------------------------------------------------------------- targets
@@ -521,3 +569,111 @@ def test_dataset_reads_real_cache():
     x, y = ds[0]
     assert x.shape == (3, S, S) and y.shape == (1, S, S)
     assert torch.isfinite(x).all() and torch.isfinite(y).all()
+
+
+# ------------------------------------------------- reference draw schedule
+
+
+def _index_cache(tmp_path, n):
+    """Crop ``i`` carries one bright pixel at (row i%8, col i//8).
+
+    After min-max the pixel is exactly 1.0 and everything else 0, so a draw's
+    source crop is readable from the tensor without trusting the dataset's own
+    bookkeeping: ``i == col * 8 + row``.
+    """
+    imgs = np.zeros((n, S, S, 3), np.uint8)
+    for i in range(n):
+        imgs[i, i % 8, i // 8] = 255
+    _write_cache(tmp_path, imgs, _square_labels(n))
+
+
+def _crop_id(x):
+    row, col = np.unravel_index(int(x.numpy()[0].argmax()), (S, S))
+    return int(col) * 8 + int(row)
+
+
+def test_reference_draw_lengths_follow_ceil_n_over_batch(tmp_path):
+    """L = ceil(N/B) unique crops, len = L*B draws, order a seeded permutation.
+
+    The published numbers fall out of the same arithmetic: 103,850/32 -> 3,245
+    unique crops and 103,840 draws; 25,850/32 -> 808 and 25,856.
+    """
+    _index_cache(tmp_path, 10)
+    ds = ReferenceDrawDataset(tmp_path, batch_size=4, augment=False, seed=5)
+    assert ds.n == 10 and ds.length == 3 and len(ds) == 12
+    ref = np.random.default_rng(5).permutation(10)
+    np.testing.assert_array_equal(ds.order, ref)
+    # Only the first L of the permutation is ever used.
+    np.testing.assert_array_equal(ds.unique, ref[:3])
+    # The same arithmetic with a different batch: ceil(10/5) -> 2, so 10 draws.
+    also = ReferenceDrawDataset(tmp_path, batch_size=5, augment=False, seed=5)
+    assert also.length == 2 and len(also) == 10
+
+
+def test_reference_draw_maps_draw_to_order_index_and_repeats_batches(tmp_path):
+    """``draw`` -> ``order[draw % L]``: the reference's ``crops[i % L]``."""
+    _index_cache(tmp_path, 10)
+    ds = ReferenceDrawDataset(tmp_path, batch_size=4, augment=False, seed=5)
+    L = ds.length
+    for draw in range(len(ds)):
+        x, y = ds[draw]
+        assert _crop_id(x) == ds.cache_index(draw) == int(ds.order[draw % L])
+        assert y.shape == (1, S, S)
+        assert float(y.max()) == pytest.approx(1.0, abs=1e-6)
+    # Draws one period apart read the same crop, as in the reference.
+    for draw in range(len(ds) - L):
+        assert ds.cache_index(draw) == ds.cache_index(draw + L)
+
+
+def test_reference_draw_never_reshuffles_but_augments_per_draw(tmp_path):
+    """One permutation for the whole run; only the epoch stream moves.
+
+    The reference shuffles once at init and re-indexes the same crops every
+    epoch, while each of the B copies of a crop gets its own augmentation draw.
+    """
+    _marker_cache(tmp_path, 6)
+    ds = ReferenceDrawDataset(tmp_path, batch_size=4, augment=True, seed=9)
+    order = ds.order.copy()
+    assert len(ds) == 8 and ds.length == 2
+    first = [ds[d][0] for d in range(len(ds))]
+    # Same epoch replays exactly.
+    assert all(torch.equal(a, ds[d][0]) for d, a in enumerate(first))
+
+    ds.set_epoch(1)
+    np.testing.assert_array_equal(ds.order, order)
+    np.testing.assert_array_equal(ds.unique, order[:2])
+    second = [ds[d][0] for d in range(len(ds))]
+    assert any(not torch.equal(a, b) for a, b in zip(first, second))
+
+    # Copies of one crop (draws a period apart) differ from each other.
+    groups = {}
+    for draw in range(len(ds)):
+        groups.setdefault(ds.cache_index(draw), []).append(ds[draw][0])
+    assert any(len({t.numpy().tobytes() for t in v}) > 1 for v in groups.values())
+
+
+def test_reference_draw_limit_trims_the_pool_before_computing_l(tmp_path):
+    _index_cache(tmp_path, 12)
+    ds = ReferenceDrawDataset(tmp_path, batch_size=4, augment=False, seed=1,
+                              limit=10)
+    assert ds.n == 10 and ds.length == 3 and len(ds) == 12
+    np.testing.assert_array_equal(ds.order,
+                                  np.random.default_rng(1).permutation(10))
+    assert max(int(ds.order[d % 3]) for d in range(len(ds))) < 10
+
+
+@pytest.mark.skipif(not (REAL_CACHE / "labels.npy").exists(),
+                    reason="reg64 valid cache not present")
+def test_reference_draw_real_cache_batch_counts():
+    """ceil(N/32) on the shared cache: valid 25,850 -> 808 batches, 25,856 draws.
+
+    Note ceil, not floor: the recipe note's "103,850/32 -> 3,245" rounds down,
+    while the published ``self.length = ceil(len(crops) / batch_size)`` gives
+    3,246 for train (``ceil(103850/32)``) and the 808 above for valid.
+    """
+    ds = ReferenceDrawDataset(REAL_CACHE, batch_size=32, augment=False)
+    assert ds.n == 25_850 and ds.length == 808 and len(ds) == 25_856
+    train_root = REAL_CACHE.parent / "train"
+    if (train_root / "labels.npy").exists():
+        tr = ReferenceDrawDataset(train_root, batch_size=32, augment=False)
+        assert tr.n == 103_850 and tr.length == 3_246 and len(tr) == 103_872

@@ -32,6 +32,11 @@ rng is keyed by ``(seed, epoch, draw)``. It also uses the published growing
 ``ShadowCache`` for its 0.5 shadow draws instead of the 512-plane pool, so the
 plane supply matches the reference: one new plane per cache miss, reused by
 index afterwards, growing across epochs (per worker).
+
+Like the published ``hmap_gen``, it builds the heatmaps once in ``__init__`` for
+the unique subset the schedule can reach and then applies the same
+``np.rot90``/flips to the cached map next to the crop, so a draw never re-runs
+the Gaussians. That is what keeps the 103,872-draw reference epoch feasible.
 """
 
 import math
@@ -202,6 +207,10 @@ class ReferenceDrawDataset(Dataset):
     while its ``p_num`` still misses, and reuses a cached plane once the cache
     has grown past it. The same class drives valid in reference mode (augmented,
     same schedule, ``seed + 1``).
+
+    Targets are precomputed once for the ``L`` reachable crops (``[L,1,S,S]``
+    float32) and re-mapped with the crop, as ``hmap_gen`` does; a draw only
+    rotates/flips the cached map, never rebuilds the Gaussians.
     """
 
     def __init__(self, cache_dir, batch_size, augment=True, seed=0, epoch=0,
@@ -229,6 +238,15 @@ class ReferenceDrawDataset(Dataset):
         # epoch here changes augmentation only, never the crop order.
         self.order = np.random.default_rng(self.seed).permutation(self.n)
         self.unique = self.order[:self.length]
+        # The published ``hmap_gen`` builds every heatmap once in ``__init__``
+        # and then rotates/flips the cached map with the crop, instead of
+        # re-running the Gaussians per draw. Only the ``L`` crops the schedule
+        # can reach need a map: ~54 MB on train, ~13 MB on valid at batch 32.
+        self.targets = np.empty((self.length, 1, self.size, self.size),
+                                np.float32)
+        for i, idx in enumerate(self.unique):
+            self.targets[i] = corner_targets(self.labels[int(idx)],
+                                             self.size).numpy()
         # The published growing cache: empty at init, one plane appended per
         # miss, reused by ``p_num - 1`` afterwards. Each worker grows its own.
         self.shadows = ShadowCache(self.size) if self.augment else None
@@ -241,10 +259,42 @@ class ReferenceDrawDataset(Dataset):
 
     def cache_index(self, draw):
         """Cache row behind item ``draw``: the reference's ``i % L``."""
-        return int(self.order[int(draw) % self.length])
+        return int(self.unique[int(draw) % self.length])
 
     def __getitem__(self, draw):
-        idx = self.cache_index(draw)
-        img = np.asarray(self.images[idx]).copy()
-        rng = item_rng(self.seed, self.epoch, draw) if self.augment else None
-        return sample(img, self.labels[idx], self.size, rng, self.shadows)
+        """One draw: cached crop -> min-max, cached map -> same geometry.
+
+        The image plane rotates about axes ``(0, 1)`` and the ``[C,S,S]`` map
+        about ``(1, 2)``, which is the one physical rotation ``hmap_gen`` gives
+        both; the horizontal flip maps the image's width axis to the map's last
+        axis and the vertical flip to its second-last. The 50% shadow lands on
+        the image only, after the geometry, and is clipped; the map is never
+        re-normalized.
+        """
+        i = int(draw) % self.length
+        img = np.array(self.images[int(self.unique[i])])
+        if img.shape[0] != self.size or img.shape[1] != self.size:
+            img = cv2.resize(img, (self.size, self.size),
+                             interpolation=cv2.INTER_LINEAR)
+        x = minmax_crop(img)
+        target = self.targets[i].copy()
+        if self.augment:
+            rng = item_rng(self.seed, self.epoch, draw)
+            k = int(rng.integers(0, 4))
+            if k:
+                x = np.rot90(x, k, axes=(0, 1))
+                target = np.rot90(target, k, axes=(1, 2))
+            if rng.random() < 0.5:
+                x = np.flip(x, axis=1)
+                target = np.flip(target, axis=2)
+            if rng.random() < 0.5:
+                x = np.flip(x, axis=0)
+                target = np.flip(target, axis=1)
+            # ``shadows=None`` is the clean twin: no supply, no shadow draw.
+            if self.shadows is not None:
+                x = augment_shadow(x, rng, self.shadows)
+            x = np.clip(x, 0.0, 1.0)
+        # rot90/flip are views: copy into a contiguous buffer before handing the
+        # tensors over, and keep the channel order (BGR) untouched.
+        return (torch.from_numpy(np.ascontiguousarray(x.transpose(2, 0, 1))),
+                torch.from_numpy(np.ascontiguousarray(target)))

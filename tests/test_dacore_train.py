@@ -172,10 +172,20 @@ def test_amp_run_saves_and_restores_the_scaler(tmp_path):
 
 
 def test_reference_iteration_smoke_train(tmp_path):
-    """``--reference-iteration --epochs 1 --limit 64`` runs and records the mode."""
+    """``--reference-iteration --epochs 1 --limit 64`` runs and records the mode.
+
+    With the targets precomputed at init this epoch is bounded by process
+    startup and the 32 tiny batches, so a generous wall-clock ceiling still
+    fails if the draw path regresses to a per-draw reconstruction.
+    """
+    import time
+
     out = tmp_path / "run"
+    started = time.monotonic()
     _run(tmp_path, out, "--reference-iteration", "--epochs", "1",
          "--limit", "64", n=64, limit=64)
+    elapsed = time.monotonic() - started
+    assert elapsed < 120.0, elapsed
     config = json.loads((out / "config.json").read_text(encoding="utf-8"))
     assert config["reference_iteration"] is True
     assert config["iteration"] == "reference" and config["limit"] == 64

@@ -795,6 +795,84 @@ def test_reference_draw_maps_draw_to_order_index_and_repeats_batches(tmp_path):
         assert ds.cache_index(draw) == ds.cache_index(draw + L)
 
 
+# Asymmetric corners: every quarter-turn / flip variant yields a distinct map.
+ASYM_CORNERS = np.array([[0.15, 0.2], [0.85, 0.25], [0.75, 0.9], [0.2, 0.8]],
+                        np.float32)
+
+
+def test_reference_draw_target_is_the_cached_map_under_the_draw_geometry(
+        tmp_path):
+    """A draw re-maps the precomputed heatmap; it never rebuilds Gaussians.
+
+    The expected map is replayed here from the draw's own ``(seed, epoch,
+    draw)`` stream: the same quarter-turn as the crop (``np.rot90`` about the
+    map's ``(1, 2)`` axes) and the same independent flips on the last
+    (horizontal) and second-last (vertical) axes.
+    """
+    import dacore.data as data_mod
+
+    n = 8
+    imgs = np.random.default_rng(4).integers(0, 255, (n, S, S, 3), np.uint8)
+    _write_cache(tmp_path, imgs, np.tile(ASYM_CORNERS, (n, 1, 1)))
+    ds = ReferenceDrawDataset(tmp_path, batch_size=4, augment=True, seed=21)
+    assert ds.targets.shape == (ds.length, 1, S, S)
+    assert ds.targets.dtype == np.float32
+    # The cache holds exactly the map of each reachable crop's label.
+    for i, idx in enumerate(ds.unique):
+        np.testing.assert_array_equal(
+            ds.targets[i], corner_targets(ds.labels[int(idx)]).numpy())
+
+    seen = set()
+    for draw in range(len(ds)):
+        _, y = ds[draw]
+        assert y.shape == (1, S, S) and y.dtype == torch.float32
+        rng = data_mod.item_rng(ds.seed, ds.epoch, draw)
+        t = ds.targets[draw % ds.length]
+        k = int(rng.integers(0, 4))
+        if k:
+            t = np.rot90(t, k, axes=(1, 2))
+        if rng.random() < 0.5:
+            t = np.flip(t, axis=2)
+        if rng.random() < 0.5:
+            t = np.flip(t, axis=1)
+        np.testing.assert_array_equal(y.numpy(), t)
+        seen.add(y.numpy().tobytes())
+    assert len(seen) > 1, "the geometry was never applied to the target"
+
+
+def test_reference_draw_builds_each_target_once_and_never_per_draw(
+        tmp_path, monkeypatch):
+    """Exactly ``L`` Gaussian builds at init, none at draw time.
+
+    The default ``DaCoreDataset`` path stays per-item, so the counting covers
+    both halves of the contract: the reference path is the only one that moved
+    the target into ``__init__``.
+    """
+    import dacore.data as data_mod
+
+    calls = []
+    real = data_mod.corner_targets
+
+    def spy(corners, *args, **kwargs):
+        calls.append(np.asarray(corners).shape)
+        return real(corners, *args, **kwargs)
+
+    monkeypatch.setattr(data_mod, "corner_targets", spy)
+    _marker_cache(tmp_path, 8)
+    ds = ReferenceDrawDataset(tmp_path, batch_size=4, augment=True, seed=3)
+    assert len(calls) == ds.length == 2 and set(calls) == {(4, 2)}
+    after_init = len(calls)
+    for draw in range(len(ds)):
+        _, y = ds[draw]
+        assert y.shape == (1, S, S)
+    assert len(calls) == after_init, "a draw rebuilt the Gaussians"
+
+    default = DaCoreDataset(tmp_path, augment=False)
+    assert len(calls) == after_init  # its init computes no targets
+    default[0]
+    assert len(calls) == after_init + 1
+
+
 def test_reference_draw_never_reshuffles_but_augments_per_draw(tmp_path):
     """One permutation for the whole run; only the epoch stream moves.
 

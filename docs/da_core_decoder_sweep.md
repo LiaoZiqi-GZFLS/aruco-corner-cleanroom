@@ -31,3 +31,12 @@
 - 单尺度是原始参考规则；5-scale 是一个显式的解码鲁棒性选项，两臂同规则重评后才可比较。
 - da_core 的 .9301 是 seed2 + 5-scale 的最佳点；3-seed 均值 .9288，不能宣称“稳定 > .93”。
 - 该结果不改变 cr64 的交付（cr64 logp 单尺度 FA .944 / G+ 1.000 / Liu .920）；da_core 是论文核心的 clean-room 复现线。
+
+## Per-size 路由（负结果，2026-12-10）
+
+- 规则：mean quad side < T 用 5-scale 0.9–1.1 @ logp 0.5，>= T 用单尺度 0.5；T=16/20/24；另测 small 单尺度 logp 0.2/0.3/0.4、small 5-scale logp 0.3/0.4。
+- 最佳 T=24（da seed2）：FA **.9261** / G+ **.995** / Liu **.9074**，extras .253/.990/1.050；T=20 为 .9242/.995/.9042。
+- 拒绝：FA < .93（−.004）、G+ ≠ 1.000、Liu −1.26（相对全局 5-scale .9200）；只有 extras 一项目标满足。
+- 分解是精确的：路由后 small-half hits = 5-scale small hits，large-half hits = single-scale；丢掉的正是 5-scale 在 **large** markers 上的收益。G+ 的 quad 最小 66 px，side 路由对 G+ 是 no-op，无法恢复 1.000；seed2 的 27 个 5-scale 增益中 20 个在 ≥20 px（Liu 到 240 px）。
+- 降低 small-half 的 logp 阈值：9 个 arm/set 均为 0 个新 hit，只增 extras；问题不是阈值。
+- 结论：**全局 5-scale 仍是正确旋钮**；per-size/scale-selective 不采纳，剩余 1 pt 不是“小码专属”。

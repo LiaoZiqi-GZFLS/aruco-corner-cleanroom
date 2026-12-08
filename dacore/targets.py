@@ -19,11 +19,14 @@ def corner_targets(corners, size=GRID, sigma2=SIGMA2):
     Each Gaussian is ``exp(-d^2 / (2*sigma2))`` on the integer pixel grid, with
     the corner at ``corner * (size-1)``, so a corner on a pixel center peaks at
     exactly 1.0. The four maps are summed and the sum is min-max normalized, so
-    ``max == 1`` and ``min == 0`` for four distinct corners.
+    ``max == 1`` and ``min == 0`` for four distinct corners. The input must be
+    exactly ``[4,2]``; anything else raises instead of being silently reshaped.
     """
     if isinstance(corners, torch.Tensor):
         corners = corners.detach().cpu().numpy()
-    c = np.asarray(corners, np.float32).reshape(4, 2)
+    c = np.asarray(corners, np.float32)
+    if c.shape != (4, 2):
+        raise ValueError(f"corners must have shape (4, 2), got {c.shape}")
     size = int(size)
     ys, xs = np.mgrid[0:size, 0:size].astype(np.float32)
     acc = np.zeros((size, size), np.float32)

@@ -114,6 +114,5 @@ class DaCoreDataset(Dataset):
             img = cv2.resize(img, (self.size, self.size),
                              interpolation=cv2.INTER_LINEAR)
         x = minmax_crop(img).transpose(2, 0, 1)
-        y = corner_targets(corners, self.size)
-        return (torch.from_numpy(np.ascontiguousarray(x)).float(),
-                torch.from_numpy(np.ascontiguousarray(y)).float())
+        y = corner_targets(corners, self.size)  # already a float32 tensor
+        return torch.from_numpy(np.ascontiguousarray(x)).float(), y

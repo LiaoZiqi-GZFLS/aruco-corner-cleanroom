@@ -9,13 +9,15 @@ geometry and the dataset contract; accuracy is a later task.
 
 from pathlib import Path
 
+import cv2
 import numpy as np
 import pytest
 import torch
 import torch.nn as nn
 
 from dacore.data import DaCoreDataset, augment_geometry, augment_photometric
-from dacore.decode import heatmap_to_corners, map_quad, order_corners
+from dacore.decode import (_blob_params, _detect_blobs, heatmap_to_corners,
+                           map_quad, order_corners)
 from dacore.model import DaCoreUNet
 from dacore.targets import corner_targets, weighted_mse
 
@@ -108,7 +110,34 @@ def test_weighted_mse_formula_and_optimum():
     assert torch.isfinite(weighted_mse(t, torch.rand_like(t)))
 
 
+@pytest.mark.parametrize("bad", [np.zeros((3, 2), np.float32),
+                                 np.zeros((4, 3), np.float32),
+                                 np.zeros((5, 2), np.float32),
+                                 np.zeros(8, np.float32),
+                                 np.zeros((1, 4, 2), np.float32)])
+def test_corner_targets_rejects_anything_but_four_by_two(bad):
+    """A silent reshape would fabricate corners; the guard must refuse instead."""
+    with pytest.raises(ValueError, match=r"\(4, 2\)"):
+        corner_targets(bad)
+
+
 # ---------------------------------------------------------------- decode
+
+
+def test_blob_params_keep_opencv_defaults_except_colour_and_area():
+    """The published demo only sets blobColor + the 60-90 area band."""
+    params = _blob_params()
+    default = cv2.SimpleBlobDetector_Params()
+    assert params.filterByColor is True and params.blobColor == 0
+    assert params.filterByArea is True
+    assert (params.minArea, params.maxArea) == (60.0, 90.0)
+    untouched = ("filterByCircularity", "minCircularity", "maxCircularity",
+                 "filterByConvexity", "minConvexity", "maxConvexity",
+                 "filterByInertia", "minInertiaRatio", "maxInertiaRatio",
+                 "minThreshold", "maxThreshold", "thresholdStep",
+                 "minRepeatability", "minDistBetweenBlobs")
+    for field in untouched:
+        assert getattr(params, field) == getattr(default, field), field
 
 
 def test_synthetic_four_blobs_decode_within_two_pixels_and_ordered():
@@ -122,6 +151,25 @@ def test_synthetic_four_blobs_decode_within_two_pixels_and_ordered():
     d = np.linalg.norm((q[:, None, :] - OFF_GRID_CORNERS[None, :, :]) * (S - 1),
                        axis=-1)
     assert float(d.min(axis=1).max()) <= 2.0
+
+
+def test_top4_mass_ranking_drops_a_weak_fifth_blob():
+    """Five detected blobs: the low-mass one is dropped, the strong four kept."""
+    strong = np.array([[8, 8], [54, 8], [54, 54], [8, 54]], np.float32) / (S - 1)
+    weak = np.array([[31, 31]], np.float32) / (S - 1)
+    hm = _gaussians(strong) + 0.6 * _gaussians(weak)
+    # Show the ranking is really exercised: the detector sees five blobs here,
+    # all inside the published area band (else this test would pass trivially).
+    norm = (hm - hm.min()) / (hm.max() - hm.min())
+    inverted = np.clip(np.rint(255.0 * (1.0 - norm)), 0, 255).astype(np.uint8)
+    assert len(_detect_blobs(inverted)) == 5
+    q = heatmap_to_corners(hm[None])
+    assert q is not None
+    np.testing.assert_allclose(q, order_corners(strong), atol=2.0 / (S - 1),
+                               rtol=0.0)
+    # The weak peak never survives as a corner.
+    d_weak = np.linalg.norm((q - weak[0]) * (S - 1), axis=1)
+    assert float(d_weak.min()) > 10.0
 
 
 def test_decode_accepts_batched_and_plain_maps():
@@ -171,10 +219,11 @@ def _square_labels(n):
 
 
 def test_dataset_item_shapes_and_per_crop_minmax(tmp_path):
-    n = 3
+    n = 4
     imgs = np.random.default_rng(0).integers(0, 255, (n, S, S, 3), np.uint8)
-    imgs[1] = 17  # constant crop: min-max must stay finite and all-zero
-    imgs[1, 5, 7, 2] = 200
+    imgs[1] = 17  # truly constant crop: min-max must fall back, not divide by 0
+    imgs[2] = 9
+    imgs[2, 5, 7, 2] = 200  # non-constant crop with the narrow range 9..200
     _write_cache(tmp_path, imgs, _square_labels(n))
     ds = DaCoreDataset(tmp_path)
     x, y = ds[0]
@@ -182,11 +231,16 @@ def test_dataset_item_shapes_and_per_crop_minmax(tmp_path):
     assert y.shape == (1, S, S) and y.dtype == torch.float32
     assert 0.0 <= float(x.min()) and float(x.max()) <= 1.0
     assert float(y.max()) == pytest.approx(1.0, abs=1e-6)
-    # Per-crop min-max, not a global scale: crop 1 has range 17..200 only.
+    # Per-crop min-max, not a global scale: crop 2 only spans 9..200.
+    x2, _ = ds[2]
+    assert float(x2.min()) == pytest.approx(0.0, abs=1e-6)
+    assert float(x2.max()) == pytest.approx(1.0, abs=1e-6)
+    assert torch.isfinite(x2).all()
+    # A truly constant crop cannot be rescaled: the floor yields a finite
+    # all-zero tensor instead of NaN/inf.
     x1, _ = ds[1]
-    assert float(x1.min()) == pytest.approx(0.0, abs=1e-6)
-    assert float(x1.max()) == pytest.approx(1.0, abs=1e-6)
     assert torch.isfinite(x1).all()
+    assert float(x1.abs().max()) == 0.0
 
 
 def test_dataset_augmentation_is_seeded_and_epoch_dependent(tmp_path):

@@ -7,6 +7,16 @@ carrying the most heatmap mass and take each one's heatmap-weighted centroid
 inside its blob circle. Fewer than four blobs rejects the crop. The four
 centroids are ordered top-most then clockwise and can be mapped back to image
 pixels with the pixel-center ``-0.5`` shift.
+
+The blob detector is configured the way the published demo configures it: only
+``blobColor = 0`` (dark) and the 60-90 px area band are set. Every other
+``SimpleBlobDetector_Params`` field keeps the OpenCV default, so the detector
+still gates on colour, circularity, convexity and inertia and still sweeps
+thresholds 50..220 in steps of 10 with ``minRepeatability = 2`` and
+``minDistBetweenBlobs = 10``. The area band therefore only bites at the upper
+thresholds (the dark region grows as the threshold rises): a synthetic
+sigma-3.16 Gaussian peak sits below 60 px at low thresholds and measures about
+78 px inside the band, i.e. the published 75 px nominal area.
 """
 
 import cv2
@@ -41,18 +51,24 @@ def _normalized(a):
     return (a - lo) / (hi - lo)
 
 
-def _detect_blobs(inverted):
-    """Dark-blob detection with the area band as the only shape gate."""
+def _blob_params():
+    """Published blob settings: dark blobs, 60-90 px area, OpenCV otherwise.
+
+    Only ``blobColor`` and the area band are set; circularity, convexity and
+    inertia filters, the 50/220/10 threshold sweep, ``minRepeatability = 2`` and
+    ``minDistBetweenBlobs = 10`` all stay at their OpenCV defaults, matching the
+    published demo.
+    """
     params = cv2.SimpleBlobDetector_Params()
-    params.filterByColor = True
     params.blobColor = 0
-    params.filterByArea = True
     params.minArea = MIN_BLOB_AREA
     params.maxArea = MAX_BLOB_AREA
-    params.filterByCircularity = False
-    params.filterByConvexity = False
-    params.filterByInertia = False
-    return cv2.SimpleBlobDetector_create(params).detect(inverted)
+    return params
+
+
+def _detect_blobs(inverted):
+    """Dark blobs in the inverted heatmap."""
+    return cv2.SimpleBlobDetector_create(_blob_params()).detect(inverted)
 
 
 def _blob_mask(xs, ys, keypoint):

@@ -1770,6 +1770,12 @@ brightness/contrast + blur + noise photometric augmentation, Adam at 1e-3, batch
 cap, early stopping with patience 8 and `min-delta 1e-4` on the un-augmented valid weighted MSE.
 No eval set was touched during training; the valid cache is the only selection signal.
 
+*E17a note:* the run above used the earlier augment-then-normalize stream with a
+brightness/blur/noise stack. `dacore/data.py` now implements the paper order instead - per-crop
+min-max, then the quarter-turn/flip geometry, then a 50% multiplicative shadow plane
+(`dacore/shadows.py`) clipped to `[0,1]`, with no photometric step. The numbers below are the
+pre-E17a run; a retrain on the new stream is a separate task.
+
 Training curve: 24 epochs (early stop), ~78 s/epoch, ~30 min on one RTX 5070 Ti. Train weighted
 MSE fell 0.01764 (epoch 1) -> 0.00346 (epoch 16) -> 0.00333 (epoch 24); valid fell 0.003346 ->
 0.001746 (epoch 16, **best-by-rule**) -> 0.001772 (epoch 24), every value finite, LR held at

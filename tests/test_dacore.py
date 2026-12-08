@@ -19,6 +19,8 @@ from dacore.data import DaCoreDataset, augment_geometry, augment_photometric
 from dacore.decode import (_blob_params, _detect_blobs, heatmap_to_corners,
                            map_quad, order_corners)
 from dacore.model import DaCoreUNet
+from dacore.shadows import (augment_shadow, circular, gradient, lines, perlin,
+                            shadow_pattern)
 from dacore.targets import corner_targets, weighted_mse
 
 S = 64
@@ -205,6 +207,83 @@ def test_map_quad_uses_pixel_center_shift():
         [[9.5, 19.5], [49.5, 19.5], [49.5, 49.5], [9.5, 49.5]], np.float32))
 
 
+# ---------------------------------------------------------------- shadows
+
+SHADOW_COMPONENTS = {"gradient": gradient, "lines": lines,
+                     "circular": circular, "perlin": perlin}
+
+
+@pytest.mark.parametrize("name", sorted(SHADOW_COMPONENTS))
+def test_shadow_components_are_finite_and_minmax_normalized(name):
+    """Each plane is a real field: finite, spanning [0,1], never a flat plate."""
+    fn = SHADOW_COMPONENTS[name]
+    for seed in range(8):
+        p = fn(S, S, np.random.default_rng(seed))
+        assert p.shape == (S, S) and p.dtype == np.float32
+        assert np.isfinite(p).all()
+        assert float(p.min()) == pytest.approx(0.0, abs=1e-6)
+        assert float(p.max()) == pytest.approx(1.0, abs=1e-6)
+        assert np.unique(p).size > 4, "a constant plane cannot cast a shadow"
+
+
+def test_shadow_components_depend_on_the_rng():
+    for name, fn in SHADOW_COMPONENTS.items():
+        a = fn(S, S, np.random.default_rng(0))
+        b = fn(S, S, np.random.default_rng(1))
+        assert not np.array_equal(a, b), name
+
+
+def test_shadow_pattern_rescales_into_the_uniform_zero_two_band():
+    """gradient x optional lines/perlin/circular, then [gmin,gmax] from U(0,2)^2."""
+    seen = []
+    for seed in range(16):
+        p = shadow_pattern(S, S, np.random.default_rng(seed))
+        assert p.shape == (S, S) and p.dtype == np.float32
+        assert np.isfinite(p).all()
+        assert 0.0 <= float(p.min()) and float(p.max()) <= 2.0
+        assert float(p.max()) - float(p.min()) > 1e-3
+        seen.append(p)
+    assert any(not np.array_equal(seen[0], p) for p in seen[1:])
+    # The paper's factor reaches 2, so a shadow may brighten: clamp at 1 would
+    # silently delete half the published range.
+    assert max(float(p.max()) for p in seen) > 1.0
+
+
+def test_augment_shadow_is_a_capped_multiply_half_the_time():
+    img = np.full((S, S, 3), 0.8, np.float32)
+    bright = np.full((S, S), 2.0, np.float32)  # 0.8 * 2 -> clipped to 1
+    applied = skipped = 0
+    for seed in range(20):
+        out = augment_shadow(img, np.random.default_rng(seed), bright)
+        assert out.shape == img.shape and out.dtype == np.float32
+        assert np.isfinite(out).all()
+        assert 0.0 <= float(out.min()) and float(out.max()) <= 1.0
+        if np.array_equal(out, img):
+            skipped += 1
+        else:
+            applied += 1
+            np.testing.assert_allclose(out, 1.0, atol=1e-6)
+    assert applied > 0 and skipped > 0
+
+
+def test_augment_shadow_draws_its_own_pattern_and_replays_from_the_seed():
+    img = np.linspace(0.0, 1.0, S * S * 3, dtype=np.float32).reshape(S, S, 3)
+    a = augment_shadow(img, np.random.default_rng(4))
+    b = augment_shadow(img, np.random.default_rng(4))
+    np.testing.assert_array_equal(a, b)
+    assert a.shape == img.shape and a.dtype == np.float32
+    assert 0.0 <= float(a.min()) and float(a.max()) <= 1.0
+
+
+def test_augment_shadow_with_a_unit_pattern_changes_nothing():
+    """Pins the helper itself: any difference a draw shows is the pattern."""
+    img = np.linspace(0.0, 1.0, S * S * 3, dtype=np.float32).reshape(S, S, 3)
+    unit = np.ones((S, S), np.float32)
+    for seed in range(10):
+        np.testing.assert_array_equal(
+            augment_shadow(img, np.random.default_rng(seed), unit), img)
+
+
 # ---------------------------------------------------------------- dataset
 
 
@@ -289,6 +368,109 @@ def test_photometric_augmentation_keeps_shape_and_dtype():
     for seed in range(10):
         out = augment_photometric(img.copy(), np.random.default_rng(seed))
         assert out.shape == img.shape and out.dtype == np.uint8
+
+
+MARKER_CORNERS = np.array([[13, 13], [50, 13], [50, 50], [13, 50]],
+                          np.float32) / (S - 1)
+
+
+def _marker_cache(tmp_path, n):
+    """Crop cache whose only content is a bright 5x5 block on each corner."""
+    imgs = np.full((n, S, S, 3), 20, np.uint8)
+    px = np.round(MARKER_CORNERS * (S - 1)).astype(int)
+    for k in range(n):
+        for x, y in px:
+            imgs[k, y - 2:y + 3, x - 2:x + 3] = 255
+    _write_cache(tmp_path, imgs, np.tile(MARKER_CORNERS, (n, 1, 1)))
+
+
+def _peaks(heat):
+    """All 3x3 local maxima of a target map that reach 0.5, as (x, y) pixels."""
+    out = []
+    for y in range(1, S - 1):
+        for x in range(1, S - 1):
+            v = heat[y, x]
+            if v >= 0.5 and v == heat[y - 1:y + 2, x - 1:x + 2].max():
+                out.append((x, y))
+    return out
+
+
+def _geometry_variants(corners):
+    """The 4 quarter-turns x 4 independent H/V flips, as corner arrays."""
+    out = []
+    for k in range(4):
+        c = np.asarray(corners, np.float32).copy()
+        for _ in range(k):
+            c = np.stack([1.0 - c[:, 1], c[:, 0]], axis=1).astype(np.float32)
+        for flip_h in (False, True):
+            for flip_v in (False, True):
+                d = c.copy()
+                if flip_h:
+                    d[:, 0] = 1.0 - d[:, 0]
+                if flip_v:
+                    d[:, 1] = 1.0 - d[:, 1]
+                out.append(d)
+    return out
+
+
+def test_dataset_paper_augmentation_puts_target_peaks_on_bright_markers(tmp_path):
+    """Order is min-max, then geometry, then the 50% shadow multiply.
+
+    Because the crop is already normalized when the shadow lands, the background
+    stays exactly 0 under any multiply, so the only non-zero input pixels are the
+    four moved markers and the target peaks must sit on them. A photometric step
+    (blur or noise) would smear or lift that background and fail both halves.
+    """
+    n = 4
+    _marker_cache(tmp_path, n)
+    ds = DaCoreDataset(tmp_path, augment=True, seed=5)
+    pset_variants = [{tuple(int(c) for c in p)
+                      for p in np.round(v * (S - 1)).astype(int)}
+                     for v in _geometry_variants(MARKER_CORNERS)]
+    for epoch in range(4):
+        ds.set_epoch(epoch)
+        for i in range(n):
+            x, y = ds[i]
+            xv = x.numpy()
+            assert np.isfinite(xv).all()
+            assert 0.0 <= float(xv.min()) and float(xv.max()) <= 1.0
+            peaks = _peaks(y[0].numpy())
+            assert len(peaks) == 4, peaks
+            # The target follows the moved corners, never the source ones.
+            assert set(peaks) in pset_variants, (epoch, i, peaks)
+            mask = np.zeros((S, S), bool)
+            for px, py in peaks:
+                mask[py - 2:py + 3, px - 2:px + 3] = True
+            assert np.all(xv[:, ~mask] == 0.0), "the shadow painted background"
+            assert float(xv[:, mask].sum()) > 0.0
+
+
+def test_dataset_shadow_splits_a_binary_crop_into_intermediate_values(tmp_path):
+    """A marker crop min-maxes to exactly {0,1}; only the shadow can split that."""
+    n = 4
+    _marker_cache(tmp_path, n)
+    ds = DaCoreDataset(tmp_path, augment=True, seed=11)
+    interior = 0
+    for epoch in range(4):
+        ds.set_epoch(epoch)
+        for i in range(n):
+            xv = ds[i][0].numpy()
+            assert np.isfinite(xv).all()
+            assert 0.0 <= float(xv.min()) and float(xv.max()) <= 1.0
+            if ((xv > 1e-6) & (xv < 1.0 - 1e-6)).any():
+                interior += 1
+    assert interior > 0, "no draw ever received a multiplicative shadow"
+
+
+def test_dataset_shadow_pool_is_seeded_sized_and_absent_for_validation(tmp_path):
+    _marker_cache(tmp_path, 2)
+    a = DaCoreDataset(tmp_path, augment=True, seed=3)
+    b = DaCoreDataset(tmp_path, augment=True, seed=3)
+    assert a.shadows.shape == (512, S, S) and a.shadows.dtype == np.float32
+    np.testing.assert_array_equal(a.shadows, b.shadows)
+    assert np.isfinite(a.shadows).all()
+    assert 0.0 <= float(a.shadows.min()) and float(a.shadows.max()) <= 2.0
+    assert DaCoreDataset(tmp_path).shadows is None
 
 
 REAL_CACHE = Path(__file__).resolve().parents[1] / "cache/reg64/valid"

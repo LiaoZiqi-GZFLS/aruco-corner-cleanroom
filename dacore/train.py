@@ -3,8 +3,8 @@
 Model selection is the published one: after each epoch the un-augmented valid
 cache is scored by ``weighted_mse`` against the summed-Gaussian target, and the
 epoch that lowers it is written to ``best.pth``. Augmentation runs only in the
-train cache, so the validation metric never sees a photometric path. Early
-stopping waits ``--patience`` epochs for at least ``--min-delta`` of val
+train cache, so the validation metric never sees the geometry/shadow path.
+Early stopping waits ``--patience`` epochs for at least ``--min-delta`` of val
 improvement and then restores the best weights. Torch/numpy and the shuffle
 order are seeded, and the dataset's own augmentation rng is seeded by
 ``(seed, epoch, index)``, so a run replays bit-exactly on the same machine.

@@ -1770,11 +1770,13 @@ brightness/contrast + blur + noise photometric augmentation, Adam at 1e-3, batch
 cap, early stopping with patience 8 and `min-delta 1e-4` on the un-augmented valid weighted MSE.
 No eval set was touched during training; the valid cache is the only selection signal.
 
-*E17a note:* the run above used the earlier augment-then-normalize stream with a
-brightness/blur/noise stack. `dacore/data.py` now implements the paper order instead - per-crop
-min-max, then the quarter-turn/flip geometry, then a 50% multiplicative shadow plane
-(`dacore/shadows.py`) clipped to `[0,1]`, with no photometric step. The numbers below are the
-pre-E17a run; a retrain on the new stream is a separate task.
+*E17a/E17b note:* the run above used the earlier augment-then-normalize stream with a
+brightness/blur/noise stack, i.e. it is the **pre-E17a photometric path**. `dacore/data.py` now
+implements the paper order instead - per-crop min-max, then the quarter-turn/flip geometry, then
+a 50% multiplicative shadow plane (`dacore/shadows.py`) clipped to `[0,1]`, with no photometric
+step. The numbers below are that pre-E17a run. The retrain on the new stream was run as E17b
+("da_core full augmentation (E17b)" below): it moves FA to .894 and Liu4K to .904, so the FA
+gap to the reference widens rather than closing.
 
 Training curve: 24 epochs (early stop), ~78 s/epoch, ~30 min on one RTX 5070 Ti. Train weighted
 MSE fell 0.01764 (epoch 1) -> 0.00346 (epoch 16) -> 0.00333 (epoch 24); valid fell 0.003346 ->
@@ -1876,6 +1878,121 @@ Concerns, stated rather than smoothed:
 - **Timing is not a result.** The infer stage ran PyTorch on CUDA (corner_ms medians 4.46 /
   3.96 / 10.54 ms including transfer), so those numbers are not comparable with the ORT/TF CPU
   corner cells and no latency claim is made; there is no ONNX/C++ export for `dacore` yet.
+
+## da_core full augmentation (E17b) (2026-12-08)
+
+E17a replaced the da_core train stream with the paper's order: per-crop min-max, then the
+quarter-turn + H/V flip geometry, then a 50 % multiplicative shadow plane (a `gradient` times
+optional `lines` / `perlin` / `circular` components, factors drawn up to 2) clipped to `[0,1]`,
+with the brightness/blur/noise stack removed from the path. The light-augmentation model of the
+section above scored .906 / 1.000 / .882 under the shipped decoder, 2.4 pt below the same-assets
+reference on FA. E17b retrains on the full recipe and re-scores it to ask whether the FA gap
+closes. Nothing else changed: same `cache/reg64` crops, same 540,281-parameter U-Net, same
+4-Gaussian target and weighted MSE, same Adam recipe, same frozen dets, same `md64` decoder and
+hit@10 px protocol, and the un-augmented valid cache is still the only selection signal. No eval
+set was read during training.
+
+Training ran 36 epochs before early stopping (~70-90 s/epoch, ~47 min on one RTX 5070 Ti).
+Train weighted MSE fell 0.01771 (epoch 1) -> 0.00158 (epoch 26) -> 0.00141 (epoch 36); valid
+fell 0.003321 (epoch 1) -> 0.001458 (**epoch 26, best-by-rule**) -> 0.001396 (epoch 36). The LR
+held 1e-3 through epoch 25 and halved to 5e-4 from epoch 26 (ReduceLROnPlateau, patience 5), and
+every value is finite - no NaN, no restart. Epochs 27 (0.001408), 31 (0.001431), 33 (0.001407)
+and 36 (0.001396) all read below the selected epoch but each gap to 0.001458 is under the 1e-4
+min-delta, so the rule kept epoch 26; none was re-selected against the eval sets.
+
+```
+PY=../opt_Aruco/.venv/Scripts/python.exe
+$PY -m dacore.train --train-cache cache/reg64/train --valid-cache cache/reg64/valid \
+    --epochs 80 --batch-size 32 --lr 1e-3 --workers 4 --patience 10 --out runs/da_core_full
+for S in fa gplus_ho liu4k; do
+  $PY -m dacore.infer --set $S --ckpt runs/da_core_full/best.pth --out runs/dacore_full/$S.tsv
+  $PY -m cr64.evaluate --set $S --corners-tsv runs/dacore_full/$S.tsv --decoder-topk 3 \
+      --out runs/dacore_full_eval/$S
+  $PY -m cr64.evaluate --set $S --corners-tsv runs/dacore_full/$S.tsv --decoder-topk 3 \
+      --decoder-score-mode hamming --out runs/dacore_full_eval_ham/$S
+done
+```
+
+All 100 images of each set were processed (`corner_valid_rate` 1.0) and the frozen dets are
+unchanged, so the GT rows are the same 502 / 200 / 950 of E14 and E1.6 - with the one FA
+difference that this arm decoded a marker on every image, so all 502 FA rows enter `n_gt`
+where the light arm, the reference and cr64 score on 501 (see the caveat below). Shipped
+default, `logp` 0.5, top-3, single scale:
+
+| set | arm | n_gt | hit | extra/img |
+|---|---|---:|---:|---:|
+| fa | da_core full aug (E17b) | 502 | .894 | 0.20 |
+| fa | da_core light aug (pre-E17a) | 501 | .906 | 0.12 |
+| fa | same-assets reference (E1.6) | 501 | .930 | 0.15 |
+| fa | cr64 E14 (the tuned net) | 501 | .944 | 0.15 |
+| gplus_ho | da_core full aug | 200 | 1.000 | 1.00 |
+| gplus_ho | da_core light aug | 200 | 1.000 | 1.00 |
+| gplus_ho | reference | 200 | 1.000 | 0.99 |
+| gplus_ho | cr64 E14 | 200 | 1.000 | 1.00 |
+| liu4k | da_core full aug | 950 | .904 | 0.75 |
+| liu4k | da_core light aug | 950 | .882 | 0.95 |
+| liu4k | reference | 950 | .885 | 0.90 |
+| liu4k | cr64 E14 | 950 | .920 | 0.57 |
+
+Row attribution for the E17b arm (same `quad_dist` labelling; rows are decoder-kept markers,
+extras broken out by decoded size, and the distance is the median mean-corner distance over the
+hit rows only - not E14's stage-wide rule):
+
+| set | corner quads | decoded rows | hit rows | extras 4x4/5x5/6x6/7x7 | median matched dist |
+|---|---:|---:|---:|---|---:|
+| fa | 524 | 469 | 449 | 1 / 7 / 11 / 1 | 1.22 px |
+| gplus_ho | 300 | 300 | 200 | 0 / 0 / 100 / 0 | 1.67 px |
+| liu4k | 1221 | 934 | 859 | 9 / 7 / 54 / 5 | 2.54 px |
+
+Against the light-aug arm (514 / 466 / 454, 1.26 px; 300 / 300 / 200, 1.83 px; 1228 / 933 /
+838, 2.80 px) the full recipe emits 10 more FA quads and 3 more decoded FA rows while losing 5
+hit rows and adding 8 extras, and on Liu4K it keeps 7 fewer quads but decodes 1 more row, gains
+21 hit rows and loses 20 extras. On the hit rows it is also marginally closer to the GT on all
+three sets (1.22 / 1.67 / 2.54 px versus 1.26 / 1.83 / 2.80). The FA shortfall is therefore in
+coverage and the id race, not in corner placement. One denominator caveat: under the new stream
+every FA image decoded at least one marker, so all 502 GT rows enter `n_gt` where the light arm
+scored on 501; against the old 501 base the E17b FA hit would read .896, still 1.0 pt below
+.906.
+
+The historical `hamming` control (hthr 0.15) reproduces the same shape:
+
+| set | E17b hamming | light-aug hamming | reference hamming | cr64 E14 hamming |
+|---|---|---|---|---|
+| fa | .863 / 0.71 | .867 / 0.63 | .904 / 0.60 | .914 / 0.55 |
+| gplus_ho | 1.000 / 1.00 | 1.000 / 1.01 | 1.000 / 0.99 | 1.000 / 1.00 |
+| liu4k | .872 / 3.40 | .844 / 3.63 | .856 / 3.74 | .895 / 3.23 |
+
+**Conclusion: the full augmentation does not close the FA gap - it trades FA for Liu4K.** Under
+the shipped `logp` 0.5 decoder E17b reads .894 / 1.000 / .904 against the light-aug arm's .906 /
+1.000 / .882: FA loses 1.2 pt (5 rows of ~500, about 0.7 binomial sigma, so a direction rather
+than a proven loss) while Liu4K gains 2.2 pt (21 rows, about 2 sigma) and drops 0.20 extra per
+image, and G+HO stays at 1.000. That puts Liu4K 1.9 pt **above** the same-assets reference and
+0.2 pt above its previous near-tie, but leaves FA 3.6 pt below the reference and 5.0 pt below
+cr64 E14. The hamming control agrees (.863 vs .867 on FA, .872 vs .844 on Liu4K), so this is not
+a `logp` calibration artefact. The honest reading is that the published multiplicative-shadow
+recipe shifts capacity toward the small, blurred, unevenly lit markers that dominate Liu4K and
+away from the FA distribution, whose markers are already dataset-augmented; it buys the Liu4K
+deficit back and pays for it on FA, where the reference still leads. Since the hit-row distance
+improved on all three sets, the remaining FA deficit is decode coverage (469 rows, 20 unmatched)
+rather than corner precision, and the same block applies to the light-aug arm.
+
+Concerns, stated rather than smoothed:
+
+- **The selection rule is coarse here.** `min_delta` is an absolute 1e-4 against a valid loss
+  around 1.4e-3, i.e. 7 % of the value, so epochs 27/31/33/36 - the last reading 4.3 % lower than
+  the selected epoch - were all filtered out. `best.pth` is epoch 26 by the stated rule; the later
+  checkpoints were not scored, to avoid selecting on the eval sets.
+- **The FA difference is inside noise, the Liu4K one is marginal.** 5 rows of 500 and 21 rows of
+  950 are 0.7 and 2.1 sigma; no significance test is claimed over three sets with one seed each.
+- **The recipe is still approximate.** The perlin component is fractal value noise, not the
+  gradient-noise library the reference uses, and the crops are the shared `reg_luma_bc` cache
+  rather than a fresh FlyingArUco export, so "full augmentation" means the published order and
+  distributions, not bit-identical planes.
+- **Timing is not a result.** This run's CUDA corner_ms medians (9.64 / 10.57 / 23.05 ms) are
+  2-2.7x the light arm's on the same box and code path - host and GPU state, not a model change -
+  so no latency claim is made and none is comparable with the ORT/TF CPU cells.
+- **In-sample, as everything here.** The three sets were scored, not trained on, but they are the
+  sets the decoder level and the half-pixel convention were chosen on.
 
 ## Not run: spec rounds E3-E6 and the gate calibration (2026-12-08)
 

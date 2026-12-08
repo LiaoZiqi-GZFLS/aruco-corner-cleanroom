@@ -18,18 +18,20 @@ before the multiply, so only the marker content is re-lit, and a factor above 1
 can brighten instead of being normalized away. ``augment_photometric`` (a
 brightness/blur/noise stack) is kept for callers and tests but is deliberately
 not part of this path - the cache already carries the dataset-level luma/blur
-color augmentations. The shadow planes come from a pool built once from a
-seeded rng; the per-item rng is seeded by ``(seed, epoch, index)``, so one epoch
-replays identically and ``set_epoch`` is all a trainer needs to refresh the
-stream. The validation path is min-max only.
+color augmentations. On the default path the shadow planes come from a pool
+built once from a seeded rng; the per-item rng is seeded by
+``(seed, epoch, index)``, so one epoch replays identically and ``set_epoch`` is
+all a trainer needs to refresh the stream. The validation path is min-max only.
 
 ``ReferenceDrawDataset`` is the published *draw schedule* around the same
 per-crop path: the trainer builds ``ceil(N / batch_size)`` batches per epoch and
 indexes ``crops[i % ceil(N / batch_size)]``, so one epoch touches only the first
 ``ceil(N / batch_size)`` entries of a permutation drawn once at init and samples
 each of them ``batch_size`` times. There is no per-epoch reshuffle; the per-draw
-rng is keyed by ``(seed, epoch, draw)``, so the copies differ from each other
-while one epoch replays exactly.
+rng is keyed by ``(seed, epoch, draw)``. It also uses the published growing
+``ShadowCache`` for its 0.5 shadow draws instead of the 512-plane pool, so the
+plane supply matches the reference: one new plane per cache miss, reused by
+index afterwards, growing across epochs (per worker).
 """
 
 import math
@@ -40,14 +42,13 @@ import numpy as np
 import torch
 from torch.utils.data import Dataset
 
-from dacore.shadows import augment_shadow, shadow_pattern
+from dacore.shadows import ShadowCache, augment_shadow, shadow_pattern
 from dacore.targets import corner_targets
 
 SIZE = 64
 
-# Shadow planes are pre-drawn once per dataset: the paper draws one per crop,
-# and a few hundred distinct planes bracket that without the per-item cost of a
-# fractal-noise build inside a worker.
+# The default (epoch-shuffle) path pre-draws a fixed pool per dataset: the
+# published growing cache is used by ``ReferenceDrawDataset`` instead.
 SHADOW_POOL = 512
 
 # cv2.rotate codes for k quarter-turns clockwise; the corner map below applies
@@ -133,8 +134,9 @@ def sample(img, corners, size, rng=None, shadows=None):
     """One cached crop -> ``(x[3,S,S], target[1,S,S])``.
 
     ``rng=None`` is the clean path: min-max only. Otherwise the order is
-    min-max, geometry, then a shadow plane from ``shadows`` with probability
-    0.5, clipped to ``[0,1]``; the target is rebuilt from the moved corners.
+    min-max, geometry, then a 50% shadow multiply (``shadows`` is a
+    ``ShadowCache`` or a fixed pool), clipped to ``[0,1]``; the target is
+    rebuilt from the moved corners.
     """
     corners = np.asarray(corners, np.float32).reshape(4, 2).copy()
     if img.shape[0] != size or img.shape[1] != size:
@@ -143,8 +145,7 @@ def sample(img, corners, size, rng=None, shadows=None):
     if rng is not None:
         x, corners = augment_geometry(x, corners, rng)
         if shadows is not None:
-            pattern = shadows[int(rng.integers(0, len(shadows)))]
-            x = augment_shadow(x, rng, pattern)
+            x = augment_shadow(x, rng, shadows)
         x = np.clip(x, 0.0, 1.0)
     y = corner_targets(corners, size)  # already a float32 tensor
     return (torch.from_numpy(np.ascontiguousarray(x.transpose(2, 0, 1))).float(),
@@ -196,8 +197,11 @@ class ReferenceDrawDataset(Dataset):
     never changes between epochs. Item ``draw`` therefore reads cache row
     ``order[draw % L]``; its augmentation stream is keyed by
     ``(seed, epoch, draw)``, so the ``B`` copies of one crop are augmented
-    independently while a replayed epoch is exact. The same class drives valid
-    in reference mode (augmented, same schedule, ``seed + 1``).
+    independently. Shadow planes come from the growing ``ShadowCache``, which is
+    stateful across epochs like the reference's: a replayed draw is only exact
+    while its ``p_num`` still misses, and reuses a cached plane once the cache
+    has grown past it. The same class drives valid in reference mode (augmented,
+    same schedule, ``seed + 1``).
     """
 
     def __init__(self, cache_dir, batch_size, augment=True, seed=0, epoch=0,
@@ -225,7 +229,9 @@ class ReferenceDrawDataset(Dataset):
         # epoch here changes augmentation only, never the crop order.
         self.order = np.random.default_rng(self.seed).permutation(self.n)
         self.unique = self.order[:self.length]
-        self.shadows = shadow_pool(self.size, self.seed) if self.augment else None
+        # The published growing cache: empty at init, one plane appended per
+        # miss, reused by ``p_num - 1`` afterwards. Each worker grows its own.
+        self.shadows = ShadowCache(self.size) if self.augment else None
 
     def __len__(self):
         return self.length * self.batch_size

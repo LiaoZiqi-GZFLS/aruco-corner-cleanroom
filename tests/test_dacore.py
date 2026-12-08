@@ -20,8 +20,8 @@ from dacore.data import (DaCoreDataset, ReferenceDrawDataset, augment_geometry,
 from dacore.decode import (_blob_params, _detect_blobs, heatmap_to_corners,
                            map_quad, order_corners)
 from dacore.model import DaCoreUNet
-from dacore.shadows import (augment_shadow, circular, gradient, lines, perlin,
-                            shadow_pattern)
+from dacore.shadows import (ShadowCache, _radial_falloff, augment_shadow,
+                            circular, gradient, lines, perlin, shadow_pattern)
 from dacore.targets import corner_targets, weighted_mse
 
 S = 64
@@ -281,6 +281,18 @@ def test_shadow_components_depend_on_the_rng():
         assert not np.array_equal(a, b), name
 
 
+@pytest.mark.parametrize("w,h", [(64, 48), (37, 64), (100, 40), (5, 5)])
+def test_shadow_components_respect_a_non_square_crop(w, h):
+    """The tile is ``2*max(w,h)``; the returned plane is exactly the crop."""
+    for name, fn in SHADOW_COMPONENTS.items():
+        p = fn(w, h, np.random.default_rng(2))
+        assert p.shape == (h, w), name
+        assert p.dtype == np.float32, name
+        assert np.isfinite(p).all(), name
+        assert float(p.min()) == pytest.approx(0.0, abs=1e-6), name
+        assert float(p.max()) == pytest.approx(1.0, abs=1e-6), name
+
+
 def test_perlin_equals_a_direct_seeded_library_call():
     """``perlin`` is the library recipe, not a look-alike: same rng, same plane.
 
@@ -316,6 +328,164 @@ def test_perlin_crops_odd_and_non_square_tiles_back_to_the_crop():
         assert float(p.min()) == pytest.approx(0.0, abs=1e-6)
         assert float(p.max()) == pytest.approx(1.0, abs=1e-6)
         assert np.unique(p).size > 4
+
+
+def test_circular_falloff_is_linear_at_half_radius():
+    """The published cone is ``1 - d/r``. A squared cone would read 0.75 here."""
+    r = 20.0
+    f = _radial_falloff(S, S, 32, 32, r)
+    assert f.shape == (S, S) and f.dtype == np.float32
+    assert float(f[32, 32]) == pytest.approx(1.0, abs=1e-6)  # centre
+    assert float(f[32, 42]) == pytest.approx(0.5, abs=1e-6)  # d = r/2
+    assert float(f[32, 47]) == pytest.approx(0.25, abs=1e-6)  # d = 3r/4
+    assert float(f[32, 52]) == pytest.approx(0.0, abs=1e-6)  # d = r
+    assert float(f[32, 60]) == 0.0  # beyond the disc
+    # Symmetry and exact linearity on one side of the centre (the peak itself is
+    # a kink: the profile is |x - cx|, linear per side).
+    np.testing.assert_allclose(f[32, 22:32], f[32, 33:43][::-1], atol=1e-6)
+    steps = np.diff(f[32, 32:53])
+    assert np.allclose(steps, -0.05, atol=1e-6)
+
+
+def test_circular_plane_stays_linear_through_its_peak():
+    """After min-max, a row through the centre is still an affine function of x."""
+    p = circular(S, S, np.random.default_rng(0))
+    cy, cx = np.unravel_index(int(np.argmax(p)), p.shape)
+    assert float(p[cy, cx]) == pytest.approx(1.0, abs=1e-6)
+    row = p[cy].astype(np.float64)
+    # Each side of the peak is linear (the peak is a |x - cx| kink, not a bend),
+    # and the clip at 0 is a knee outside the lit run. A squared cone fails.
+    for side in (row[:cx + 1], row[cx:]):
+        lit = side[side > 0]
+        assert lit.size >= 2
+        assert float(np.abs(np.diff(lit, 2)).max()) < 1e-4
+    # And the profile actually falls off from the peak.
+    assert float(row[cx - 1] if cx else row[cx + 1]) < 1.0
+
+
+def test_gradient_is_an_affine_ramp_on_the_crop():
+    """Centre-cropped rotation of a linear ramp is still affine in (x, y)."""
+    ys, xs = np.mgrid[0:S, 0:S].astype(np.float32)
+    a = np.stack([xs.ravel(), ys.ravel(), np.ones(S * S, np.float32)], axis=1)
+    for seed in range(6):
+        g = gradient(S, S, np.random.default_rng(seed))
+        assert g.shape == (S, S) and g.dtype == np.float32
+        assert float(g.min()) == pytest.approx(0.0, abs=1e-6)
+        assert float(g.max()) == pytest.approx(1.0, abs=1e-6)
+        coef, *_ = np.linalg.lstsq(a, g.ravel(), rcond=None)
+        resid = np.abs(a @ coef - g.ravel()).max()
+        assert float(resid) < 1e-3
+        # The ramp spans half of the 2*max tile, so its slope is ~1/S per px.
+        slope = float(np.hypot(coef[0], coef[1]))
+        assert 0.005 < slope < 0.03, slope
+        # A ramp has no flat plateaus; the banded component below does.
+        assert not np.any(np.abs(np.diff(g, axis=1)) < 1e-7)
+
+
+def test_lines_is_a_banded_plane_not_a_ramp():
+    """Three rotated paint/skip passes leave flat plateaus and non-affine edges."""
+    ys, xs = np.mgrid[0:S, 0:S].astype(np.float32)
+    a = np.stack([xs.ravel(), ys.ravel(), np.ones(S * S, np.float32)], axis=1)
+    for seed in range(4):
+        l = lines(S, S, np.random.default_rng(seed))
+        assert l.shape == (S, S) and l.dtype == np.float32
+        assert float(l.min()) == pytest.approx(0.0, abs=1e-6)
+        assert float(l.max()) == pytest.approx(1.0, abs=1e-6)
+        interior = l[1:-1, 1:-1]
+        local = np.zeros(interior.shape, np.float32)
+        for dy in (-1, 0, 1):
+            for dx in (-1, 0, 1):
+                local = np.maximum(local, np.abs(interior - l[1 + dy:S - 1 + dy,
+                                                               1 + dx:S - 1 + dx]))
+        # Band interiors are exactly constant; the rotation/perspective only
+        # touches their edges, so a healthy share of the crop stays flat.
+        assert float((local < 1e-6).mean()) > 0.1
+        # The bands are not an affine plane (the ramp above is).
+        coef, *_ = np.linalg.lstsq(a, l.ravel(), rcond=None)
+        assert float(np.abs(a @ coef - l.ravel()).max()) > 0.05
+
+
+def test_shadow_components_replay_exactly_from_their_seed():
+    for name, fn in SHADOW_COMPONENTS.items():
+        a = fn(S, S, np.random.default_rng(13))
+        b = fn(S, S, np.random.default_rng(13))
+        np.testing.assert_array_equal(a, b, err_msg=name)
+
+
+class _ScriptedPNum:
+    """An rng whose first scalar ``integers`` call returns a fixed ``p_num``.
+
+    Everything after that delegates to a real ``Generator``, so the generated
+    plane is still a real shadow plane; only the cache lookup is scripted.
+    """
+
+    def __init__(self, rng, p_num):
+        self._rng = rng
+        self._p_num = int(p_num)
+        self._used = False
+
+    def integers(self, low, high=None, size=None, **kwargs):
+        if not self._used and size is None:
+            self._used = True
+            return np.int64(self._p_num)
+        if size is None:
+            return self._rng.integers(low, high, **kwargs)
+        return self._rng.integers(low, high, size=size, **kwargs)
+
+    def __getattr__(self, name):
+        return getattr(self._rng, name)
+
+
+def test_shadow_cache_grows_by_one_per_miss_and_reuses_the_index():
+    """``p_num > len`` appends and returns the new plane; otherwise ``cache[p_num-1]``."""
+    cache = ShadowCache(S)
+    assert len(cache) == 0 and cache.hits == 0 and cache.misses == 0
+
+    a = cache.get(_ScriptedPNum(np.random.default_rng(0), 7))
+    assert len(cache) == 1 and cache.misses == 1 and a is cache[0]
+
+    # p_num 2 exceeds the one existing plane -> grow instead of indexing.
+    b = cache.get(_ScriptedPNum(np.random.default_rng(1), 2))
+    assert len(cache) == 2 and cache.misses == 2 and b is cache[1]
+    assert not np.array_equal(a, b)
+
+    # p_num 1 and 2 now fit: pure reuse, cache length unchanged.
+    c = cache.get(_ScriptedPNum(np.random.default_rng(2), 1))
+    d = cache.get(_ScriptedPNum(np.random.default_rng(3), 2))
+    assert len(cache) == 2 and cache.hits == 2 and cache.misses == 2
+    assert c is cache[0] and d is cache[1]
+    for p in (a, b):
+        assert p.shape == (S, S) and p.dtype == np.float32
+        assert 0.0 <= float(p.min()) and float(p.max()) <= 2.0
+
+
+def test_shadow_cache_grows_monotonically_and_returns_cached_planes():
+    cache = ShadowCache(S)
+    rng = np.random.default_rng(4)
+    lengths, seen = [], []
+    for _ in range(120):
+        seen.append(cache.get(rng))
+        lengths.append(len(cache))
+    assert lengths == sorted(lengths)
+    assert 1 <= lengths[-1] <= 120
+    assert cache.hits + cache.misses == 120 and cache.misses == len(cache)
+    ids = {id(p) for p in cache.patterns}
+    assert all(id(p) in ids for p in seen), "a draw used a plane outside the cache"
+
+
+def test_augment_shadow_reads_the_cache_only_when_the_05_passes():
+    """The 0.5 decision is separate: a skipped draw must not grow or hit the cache."""
+    img = np.full((S, S, 3), 0.6, np.float32)
+    cache = ShadowCache(S)
+    applied = 0
+    for seed in range(60):
+        out = augment_shadow(img, np.random.default_rng(seed), cache)
+        assert out.shape == img.shape and 0.0 <= float(out.min()) <= float(out.max()) <= 1.0
+        if not np.array_equal(out, img):
+            applied += 1
+    assert applied > 0
+    assert cache.hits + cache.misses == applied
+    assert cache.misses == len(cache) > 0
 
 
 def test_shadow_pattern_rescales_into_the_uniform_zero_two_band():
@@ -636,7 +806,9 @@ def test_reference_draw_never_reshuffles_but_augments_per_draw(tmp_path):
     order = ds.order.copy()
     assert len(ds) == 8 and ds.length == 2
     first = [ds[d][0] for d in range(len(ds))]
-    # Same epoch replays exactly.
+    # Same epoch replays exactly while the fresh cache keeps missing: every
+    # p_num (~1..1e5) is far above a cache of a few planes, so each replay
+    # regenerates the same plane from the same draw stream.
     assert all(torch.equal(a, ds[d][0]) for d, a in enumerate(first))
 
     ds.set_epoch(1)
@@ -660,6 +832,48 @@ def test_reference_draw_limit_trims_the_pool_before_computing_l(tmp_path):
     np.testing.assert_array_equal(ds.order,
                                   np.random.default_rng(1).permutation(10))
     assert max(int(ds.order[d % 3]) for d in range(len(ds))) < 10
+
+
+def test_reference_draw_shadows_come_from_the_growing_cache(tmp_path):
+    """Reference mode swaps the 512-plane pool for the published growing cache.
+
+    A clean twin with the supply removed sees the same geometry (the shadow is
+    the last draw), so any tensor difference marks a draw that took a plane from
+    the cache. Every such draw must be one cache access (miss or hit), and the
+    misses are exactly the cache length, so the cache is the only supply.
+    """
+    n = 8
+    imgs = np.random.default_rng(3).integers(0, 255, (n, S, S, 3), np.uint8)
+    _write_cache(tmp_path, imgs, _square_labels(n))
+    ds = ReferenceDrawDataset(tmp_path, batch_size=4, augment=True, seed=13)
+    assert isinstance(ds.shadows, ShadowCache)
+    assert len(ds.shadows) == 0, "the cache starts empty, as published"
+    # The same schedule with the shadow supply removed: identical geometry, so
+    # a differing tensor means a shadow was applied.
+    clean = ReferenceDrawDataset(tmp_path, batch_size=4, augment=True, seed=13)
+    clean.shadows = None
+
+    applied = 0
+    for draw in range(len(ds)):
+        x, y = ds[draw]
+        xc, _ = clean[draw]
+        v = x.numpy()
+        assert np.isfinite(v).all()
+        assert 0.0 <= float(v.min()) and float(v.max()) <= 1.0
+        if not np.array_equal(v, xc.numpy()):
+            applied += 1
+        assert float(y.max()) == pytest.approx(1.0, abs=1e-6)
+    assert applied > 0, "no draw ever received a shadow"
+    assert ds.shadows.hits + ds.shadows.misses == applied
+    assert ds.shadows.misses == len(ds.shadows) > 0
+
+    # A clean reference dataset has no shadow supply at all.
+    clean = ReferenceDrawDataset(tmp_path, batch_size=4, augment=False, seed=13)
+    assert clean.shadows is None
+    # The default (epoch-shuffle) dataset keeps its fixed pool, not the cache.
+    from dacore.data import DaCoreDataset
+    assert isinstance(DaCoreDataset(tmp_path, augment=True, seed=13).shadows,
+                      np.ndarray)
 
 
 @pytest.mark.skipif(not (REAL_CACHE / "labels.npy").exists(),

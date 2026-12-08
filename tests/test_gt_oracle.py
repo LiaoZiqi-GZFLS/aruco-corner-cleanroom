@@ -62,6 +62,25 @@ def test_oracle_rows_use_dets_timing_and_skip_gt_without_dets(tmp_path):
     assert rows[0][0] == str(tmp_path / "root" / "a.jpg")
 
 
+def test_oracle_rows_shift_gt_into_the_pixel_center_convention(tmp_path):
+    """GT rows carry the -0.5 px shift; ``shift=0`` reproduces the pre-E14 TSV."""
+    assets = tmp_path / "assets"
+    (assets / "dets").mkdir(parents=True)
+    (assets / "gt").mkdir(parents=True)
+    (assets / "dets" / "fa.json").write_text(json.dumps(
+        [{"image": "a.jpg", "det_ms": 1.0, "boxes": [[0, 0, 1, 1]]}]),
+        encoding="utf-8")
+    (assets / "gt" / "fa.json").write_text(json.dumps({
+        "a.jpg": [{"dict_name": "DICT_ARUCO_MIP_36H12", "marker_id": 7,
+                   "corners": _q(3, 4).tolist()}],
+    }), encoding="utf-8")
+    rows, _ = gt_oracle_tsv.rows("fa", assets=assets, root=tmp_path / "root")
+    assert np.allclose(rows[0][2], _q(3, 4) - 0.5)
+    rows0, _ = gt_oracle_tsv.rows("fa", assets=assets, root=tmp_path / "root",
+                                  shift=0.0)
+    assert np.allclose(rows0[0][2], _q(3, 4))
+
+
 def test_cli_passes_decoder_topk_and_corners_tsv(monkeypatch, tmp_path):
     """Both flags reach ``run_set``; ``--onnx`` may be omitted with a TSV."""
     params = list(inspect.signature(evaluate.run_set).parameters)

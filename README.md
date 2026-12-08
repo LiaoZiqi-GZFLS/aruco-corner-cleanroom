@@ -1,10 +1,11 @@
 # cr64: clean-room ArUco corner model
 
-**Status: NOT ACCEPTED (2026-12-09, re-measured with the E9b decoder default).** Measured
-against the same-assets reference, cr64
-fails the acceptance gate on the FA set and on corner latency. This repository publishes
-the model, the measurements and the failures; it does not claim a replacement for
-DeepArUco.
+**Status: accuracy ACCEPTED, speed NOT ACCEPTED (2026-12-09, E14 half-pixel mapping).**
+Measured against the same-assets reference, cr64 clears the accuracy acceptance gate
+(.904 / 1.000 / .835) on all three sets and now leads the reference on FA and Liu4K; it still
+fails the corner-latency gate on all three sets and stays +0.01 extra/img above the reference
+on G+HO. This repository publishes the model, the measurements and the remaining failure; it
+does not claim DeepArUco parity on speed.
 
 Independent Apache-2.0 corner stage for ArUco markers, written from scratch. It contains
 no DeepArUco code, weights, ONNX exports or post-processing: the architecture, losses,
@@ -17,12 +18,14 @@ not redistributed; see `NOTICE` and `assets/ASSETS.md`.
 
 - Input: 64x64 BGR crop around a detection box, per-crop min-max normalized.
 - Output: 4-channel corner heatmap at 64x64 plus 8 sub-cell offset channels.
+- Crop-to-image mapping: pixel centers, `x = X1 + u*W - 0.5` (`cr64.infer.map_quad`, the same
+  shift in `cpp/cr64_probe.cpp`); the missing half pixel was E14.
 - Decode/corner gate: per-channel peak, mass gate, four-peaks-or-reject, geometry check.
 - Size: 289,316 parameters, 227.6 MMAC (455 MFLOP) per crop, ONNX 1,160,100 B, opset 17.
 - Weights: `weights/cr64_64.onnx` (OpenCV `cv::dnn` / ONNX Runtime) and
   `weights/cr64_64.pth` (PyTorch checkpoint, 1,177,717 B, best epoch 27 of 30).
 
-## Acceptance (measured, not met)
+## Acceptance (accuracy met, speed not met)
 
 Protocol: the frozen `assets/dets` boxes, the same `md64` C++ decoder
 (`assets/decoder/md64_dict.onnx`), hit@10 px (decoded id in the GT set and mean corner
@@ -32,53 +35,73 @@ is `n_gt_all`. The reference is the DeepArUco corner stage re-scored on the same
 frozen dets, decoder and protocol (E1.6); the historical `.904 / 1.000 / .835` is not the
 comparison. Both columns are decoded with the shipped default, the codebook-calibrated
 `logp` score at `--logp-thr 0.5` (E9b); the same-assets reference is not scored by an older
-rule.
+rule. cr64's corners are the E14 mapping (pixel-center `-0.5` px), the reference's are
+unchanged because its own output already sits on the decoder's phase (E14).
 
-| set | same-assets DeepArUco | cr64 (E1 corners) | verdict |
+| set | same-assets DeepArUco | cr64 (E14 corners) | verdict |
 |---|---:|---:|---|
-| FA hit | .930 | .862 | fail |
+| FA hit | .930 | .944 | lead |
 | G+HO hit | 1.000 | 1.000 | equal |
-| Liu4K hit | .885 | .905 | lead |
-| FA extra | 0.15 | 0.19 | fail |
-| G+HO extra | 0.99 | 1.00 | fail (+0.01, annotation floor) |
-| Liu4K extra | 0.90 | 0.54 | better |
+| Liu4K hit | .885 | .920 | lead |
+| FA extra | 0.15 | 0.15 | equal |
+| G+HO extra | 0.99 | 1.00 | +0.01, annotation floor |
+| Liu4K extra | 0.90 | 0.57 | better |
 | C++ corner_ms FA/G+/Liu | 2.7/2.2/5.3 | 3.69/2.82/9.66 | fail |
 
-The decoder rule is not what separates the two arms: under the pre-E9b `hamming` rule the
-same corner sets score .904 / .60 against .797 / .99 on FA and .856 / 3.74 against
-.869 / 3.28 on Liu4K. Switching the rule lifts cr64 more than the reference (FA +6.5 pt
-against +2.6 pt hit), which is why the FA gap narrows from 10.8 to 6.8 pt - but it is
-calibrated on these three sets, so .862 is an in-sample number, not a held-out one.
+The acceptance targets are FA hit >= .904, G+HO hit >= 1.000, Liu4K hit >= .835 and the
+three latency cells: every accuracy cell is met (.944 / 1.000 / .920) and every latency
+cell fails. The E14 session ran on a loaded host, measuring corner_ms 7.2 / 2.9 / 17.8 (C++)
+and 27.3 / 16.0 / 65.5 (Python/ORT) against 7.6 / 2.8 / 17.4 and 25.4 / 16.7 / 65.1 before the
+fix - load noise, because the shift adds no work. The idle-host figures in the table are the
+E1.7 and E1 measurements.
+
+The decoder rule is not what separates the two arms under either corner convention. On the
+pre-E14 corners, the historical `hamming` rule scores .904 / .60 against cr64's .797 / .99 on
+FA and .856 / 3.74 against .869 / 3.28 on Liu4K. After the E14 fix both arms improve and cr64
+leads under `hamming` too (.914 / .55 on FA, .895 / 3.23 on Liu4K), while the switch from
+`hamming` to `logp` lifts cr64 FA +3.0 pt (against the reference's +2.6 pt) - but the logp level
+is calibrated on these three sets, so .944 is an in-sample number, not a held-out one.
 
 The Python/ORT arm fails its latency target as well: corner_ms 21.4 / 12.8 / 50.3 against
-the reference's 9.8 / 7.5 / 17.3. C++ hit and extra/img match the Python arm (Liu4K differs
-by one decoded row, 0.55 vs 0.54).
+the reference's 9.8 / 7.5 / 17.3 on an idle host. C++ hit and extra/img match the Python arm
+exactly on all three sets.
 
 ## Attribution
 
-- The FA loss was on the decoder side, not the corners. E1's quads are closer to GT than the
-  reference's (median 0.32 px vs 0.89 px, no scale bias) and under the historical `hamming`
-  score GT-exact quads decode to only .867, while the reference's looser quads reach .904. The
-  measured mechanism is a cross-size race: the decoder's `hamming / s^2` score is compared
-  across marker sizes with no per-size calibration, so a 1-2 bit 4x4 near-match beats the
-  correct 6x6 id on a sub-pixel different quad (E1, E1.6, E8).
-- Searching the fourth size (E1.5) and sweeping five quad scales with a best/vote consensus
-  (E8) both move the race without closing it; neither was adopted. Scoring each candidate by
-  the codebook-calibrated significance of its bit distance (E9) does fix the re-ranking -
-  every re-ranked row lands on the correct 6x6 - but the a-priori `p < 1e-3` level was
-  stricter than `hthr` at 6x6 and cost 1.9 pt of FA hit. E9b calibrated that level to 0.5
-  (no 4x4 candidate short of an exact match, 6x6 out to 6 bits) and made it the default:
-  FA .797 -> .862 with extras .99 -> .19, Liu4K .869 -> .905 with extras 3.28 -> 0.54,
-  G+HO unchanged. The same rule lifts the GT-exact oracle from .867 to .908 on FA, so the
-  decoder now leaves ~4.6 pt of the FA gap to the corner stage instead of capping it.
-- The FA hit rate still fails the reference (.862 vs .930, 6.8 pt) and FA extras still sit
-  slightly above it (.19 vs .15). With the decoder settled (GT-exact oracle .908), roughly
-  4.6 pt of that gap is corner-side and ~2.2 pt is decoder/annotation; the reference beating
-  GT-exact quads (.930 vs .908) is still unexplained (E1.6). The E9b level was picked on these
-  three sets, so .862 is an in-sample calibration, not a held-out one. Liu4K now leads the
-  reference on both hit and extras. Feeding the md64 size head's confidence back into the score
-  as a prior does not recover the ~2.2 pt decoder residue: every tested weight loses hit on both
-  arms, so that term is closed as well (E13).
+- The FA loss was a half-pixel coordinate convention between the corner stage and the
+  decoder, not the corner net. The reference's quads sat a constant (-0.48, -0.53) px from
+  cr64's and from the GT (identity rotation, no scale), and shifting cr64's quads by -0.5 px
+  before decode lifts FA .862 -> .944 and Liu4K .905 -> .920 while FA extras fall, under
+  `logp` 0.5 *and* under the historical `hamming` rule (.797 -> .914 FA). The crop-to-image map
+  now uses the pixel-center convention, `x = X1 + u*W - 0.5`, instead of `x = X1 + u*W`; the
+  half pixel is either the resize inverse (the crop's border grid starts at `X1 - 0.5`
+  because OpenCV puts a pixel's center at its integer index) or the decoder's fixed
+  `{0..63}` destination grid - a structure analysis could not separate the two without the
+  reference model, and E14 does not either. It applies the constant in the stage this project
+  owns and leaves the frozen decoder untouched. The reference model absorbed the complementary
+  half pixel in its own training pipeline, which is why its output already sat on the
+  decoder's phase and the GT-exact oracle sat below it.
+- The GT annotations are on the other side of that convention: after the fix cr64's quads are
+  a median 0.69 px from GT (FA) instead of 0.32 px, while the shifted GT oracle rises from
+  .908 to .950. A 0.5 px translation cannot move hit@10 px by itself (the tolerance is 10 px);
+  the gain is entirely decode-side, and the same shift applied to the oracle proves the effect
+  is the convention rather than cr64's corner accuracy. The reference's corners stay at
+  .930 / .885 because they are already on the decoder's phase (E14).
+- The decoder-side work that preceded this is still what the shipped rule rests on. The
+  historical `hamming / s^2` score is compared across marker sizes with no per-size
+  calibration, so a 1-2 bit 4x4 near-match could beat the correct 6x6 id (E1, E1.6, E8);
+  scoring each candidate by the codebook-calibrated significance of its bit distance (E9)
+  fixed the re-ranking but the a-priori `p < 1e-3` level cost 1.9 pt of FA hit. E9b calibrated
+  that level to 0.5 (no 4x4 candidate short of an exact match, 6x6 out to 6 bits) and made it
+  the default: FA .797 -> .862 with extras .99 -> .19, Liu4K .869 -> .905 with extras
+  3.28 -> 0.54, G+HO unchanged. Those were measured on the pre-E14 corners; the rule itself is
+  unchanged, and on the corrected corners it scores .944 / 1.000 / .920.
+- What is left of the reference gap is now the reverse of the E1 picture: cr64 leads the
+  reference by 1.4 pt on FA and 3.5 pt on Liu4K, ties on G+HO hit, matches its FA extras
+  (.15) and beats its Liu4K extras (.57 vs .90). G+HO extras stay at 1.00 against 0.99, the
+  annotation floor (the unannotated third marker of E1). Feeding the md64 size head's
+  confidence back into the score as a prior does not move any of this: every tested weight
+  loses hit on both arms (E13).
 - The speed gap is compute-bound, not overhead-bound: 84-87% of C++ `corner_ms` is the
   single batched `cv::dnn` forward (86% of the pre+forward+decode split), and every
   thread/winograd/batching knob was measured - none closes it (E1.7). A width-0.5 net cuts
@@ -88,17 +111,17 @@ by one decoded row, 0.55 vs 0.54).
 
 ## Not accepted: what is missing
 
-The FA gap localizes to the decoder, not to a better corner net: the per-size calibrated
-decode score and its acceptance level are now settled (E9 + E9b, logp at 0.5) and lift the
-GT-exact oracle to .908 on FA, so ~4.6 pt of the remaining 6.8 pt is the corner stage's own to
-earn; quads optimized for decode rather
-than for GT distance is still untried, and why the reference's quads land on the winning side
-of the cross-size race more often is still unexplained (E1.6). The adopted threshold *is*
-tuned on these evaluation sets (that is the one number here that is not a held-out result),
-so .862 should be read as an upper bound until a level can be derived without them.
-Speed needs a cheaper net or quantization - the measured width-0.5 variant is not enough on
-Liu4K, and the narrower 0.4 variant is slower still on `cv::dnn` (E12), so the width lever is
-closed on this engine.
+Accuracy is met on all three sets, but the speed gate is not: C++ corner_ms 3.69 / 2.82 /
+9.66 against 2.7 / 2.2 / 5.3, and the Python/ORT arm misses its targets too. Speed needs a
+cheaper net or quantization - the measured width-0.5 variant is not enough on Liu4K, and the
+narrower 0.4 variant is slower still on `cv::dnn` (E12), so the width lever is closed on this
+engine. Two accuracy caveats stay open. First, both the logp acceptance level (E9b) and the
+half-pixel convention (E14) were measured on these three sets; the convention is a geometric
+argument confirmed on them, but .944 should be read as an in-sample number until a held-out
+set exists. Second, the fix aligns the corner stage to the decoder's phase rather than the
+other way round: the GT annotations sit 0.5 px from that phase, and the half pixel could
+equally have been absorbed inside the frozen `md64` decoder - that would have moved every arm,
+including the reference, so it was not taken here.
 
 ## Negative results
 
@@ -115,7 +138,7 @@ closed on this engine.
 | E13 | md64 size-head prior `w * size_logit[s]` added to the logp ranking score, `w` = 0.5 / 1.0 / 2.0 | FA .862 -> .854 / .842 / .830, Liu4K .905 -> .896 / .882 / .875, reference loses the same way (.930 -> .922 / .906 / .880); extras fall only because rows are removed (0 new rows in 12 cells, 12-70 lost), so the head's confidence is not the missing decoder term; default stays `w` = 0 |
 
 Details, row-level attribution and commands are in `docs/experiments.md` (E1, E1.5, E1.6,
-E1.7, E2, E7, E8, E9, E9b, E10, E11, E12, E13).
+E1.7, E2, E7, E8, E9, E9b, E10, E11, E12, E13, E14).
 
 ## Reproduce
 
@@ -152,9 +175,13 @@ python -m cr64.export_onnx --ckpt runs/cr64_64/best.pth --out weights/cr64_64.on
 # weights/cr64_64.pth is that run's best checkpoint (sha256 f24f6e14...9986f), so the
 # shipped ONNX can also be re-exported without retraining: --ckpt weights/cr64_64.pth
 for s in fa gplus_ho liu4k; do
-  python -m cr64.evaluate --set $s --onnx weights/cr64_64.onnx --out runs/e1/$s
-  python -m cr64.evaluate --set $s --onnx weights/cr64_64.onnx --backend cpp --out runs/cpp/$s
+  # E14 corners (runs/e1/* held the same weights under the pre-E14 +0.5 px mapping)
+  python -m cr64.evaluate --set $s --onnx weights/cr64_64.onnx --out runs/e14/$s
+  python -m cr64.evaluate --set $s --onnx weights/cr64_64.onnx --backend cpp --out runs/e14_cpp/$s
   # the pre-E9b archive: add --decoder-score-mode hamming (same corners, hamming decode)
+  # the diagnostic GT oracle (quads shifted -0.5 px to the decoder's pixel-center convention):
+  python tools/gt_oracle_tsv.py --set $s --out runs/oracle/$s.tsv   # --shift 0 = pre-E14
+  python -m cr64.evaluate --set $s --corners-tsv runs/oracle/$s.tsv --out runs/oracle/$s
 done
 python -m pytest -q
 ```

@@ -5,14 +5,16 @@ re-scored on the frozen dets, the same `md64` decoder and the same hit@10 px pro
 the historical `hamming` decode it gives .904 / 1.000 / .856 hit with 0.60 / 0.99 / 3.74 extra
 per image; under the shipped default (E9b `logp` at 0.5) it gives .930 / 1.000 / .885 with
 0.15 / 0.99 / 0.90. The historical `.904 / 1.000 / .835` of the design spec is superseded.
-Against that reference cr64's E1 corners score **.797 / 1.000 / .869** hit with
+Against that reference cr64's E1 corners scored **.797 / 1.000 / .869** hit with
 **0.99 / 1.00 / 3.28** extra under `hamming`, and **.862 / 1.000 / .905** with
-**0.19 / 1.00 / 0.54** under the shipped default, while the C++ corner stage is
-**3.69 / 2.82 / 9.66 ms** against the 2.7 / 2.2 / 5.3 ms target - **NOT ACCEPTED**: FA hit
-and FA extra fail, G+HO is equal, Liu4K leads, and all three latency cells fail (the
-Python/ORT arm misses its targets too). The FA gap is decoder-side (E1, E1.6) and the
-calibrated score narrows it from 10.8 to 6.8 pt (E9b) while raising the GT-exact decode ceiling
-from .867 to .908, but the level it uses was calibrated on these sets. The other candidate fixes (E1.5 top-4, E8 multi-scale) and the width-0.5 speed
+**0.19 / 1.00 / 0.54** under the shipped default - and the FA loss turned out to be a
+half-pixel coordinate convention, not the corner net (E14). With the crop-to-image map
+corrected to pixel centers, the same weights and decoder score **.944 / 1.000 / .920** hit with
+**0.15 / 1.00 / 0.57** extra: every accuracy cell of the acceptance gate
+(.904 / 1.000 / .835) is met and cr64 now leads the reference on FA and Liu4K. The C++ corner
+stage is **3.69 / 2.82 / 9.66 ms** against the 2.7 / 2.2 / 5.3 ms target, so the pipeline is
+**accuracy accepted, speed NOT ACCEPTED**. The other candidate fixes (E1.5 top-4, E8
+multi-scale) and the width-0.5 speed
 tier (E7) are negative; the 96 px input A/B (E2) is negative too - 1.0 pt of FA and 2.2 pt
 of Liu4K hit lost for 2.1-2.4x corner cost, so 64 px stays. E9's a-priori gate was negative
 at 3.0 and was adopted at 0.5 in E9b. The fixed-scale sweep (E10) and both width tiers
@@ -21,8 +23,7 @@ re-checked under the adopted rule (E11 for width 0.5, E12 for width 0.4) are neg
 `cv::dnn` (its 26-channel convs are the slow point of the width lever), so width 1.0 remains
 the only model and no speed tier exists at any measured width. Feeding the md64 size head back
 into the score as a prior (E13) is negative too: every weight from 0.5 to 2.0 loses FA and Liu4K
-hit on both arms because the prior can only remove rows the logp ranking already accepted, so
-the ~2.2 pt decoder-side residue is not the head's unused confidence.
+hit on both arms because the prior can only remove rows the logp ranking already accepted.
 The acceptance table lives in `README.md`; each experiment below is self-contained with its
 own gate, attribution and commands. The spec's E3-E6 rounds were not run; the last section
 states why, and that the score/mass gates were never calibrated.
@@ -285,6 +286,14 @@ side of that race a marker lands on. Why the reference's quads land on the winni
 often than E1's near-GT quads is not identified here; it is not corner precision, since more
 precision measured against GT moves FA the wrong way (0.904 ref at 0.89 px, 0.867 GT at 0 px,
 0.797 E1 at 0.32 px).
+
+**Correction (E14).** The paragraph above tested a *scale* offset and called it a global
+convention offset; the *translation* was never tried. It is there: a -0.5 px shift of the quads
+before decode is worth +8.2 pt FA hit on E1's corners and +4.2 pt even on GT-exact quads, and
+the cause is the missing half pixel of the crop-to-image map. That also explains the pattern
+this section could only describe: the decoder's phase sits 0.5 px from the GT annotation
+convention, so GT-exact quads were not the decoder's optimum and the reference's "less
+accurate" quads were - by accident - on the phase the decoder wants.
 
 Decision. The same-assets reference is the binding comparison and the old .904 / 1.000 / .835
 is historical. E1 matched the reference on G+HO (1.000) and leads on Liu4K (+1.4 pt hit,
@@ -1479,6 +1488,143 @@ Concerns, stated rather than smoothed:
   size head's unused confidence: it is a corner-side/annotation residue (GT-exact oracle .908
   vs E1 .862) plus the unexplained fact that the reference beats GT-exact quads (.930). Adding
   more of the head (larger `w`, or gating on it) makes both metrics worse.
+
+## E14: half-pixel crop-to-image mapping (2026-12-09)
+
+The question was whether the FA gap was the corner net or a coordinate convention. A
+read-only analysis of the local reference model (no AGPL code, weights or exports used) fitted
+its quads against cr64's and the GT and found a constant translation - identity rotation, no
+scale - of (-0.48, -0.53) px, and shifting cr64's quads by -0.5 px *before decode* raised FA
+hit by 8 pt without touching the model. A constant translation between two stages that both
+claim to report marker corners in image pixels is a frame mismatch, and there are two
+candidates, both half a pixel: the crop-to-image inverse of `cv2.resize` (the crop's border
+grid starts at `X1 - 0.5` because OpenCV puts a pixel's center at its integer index, while
+the old map used `x = X1 + u*W`), or the decoder's fixed `{0..63}` destination grid inside
+`decode_bench`, which samples pixel centers where a pixel-edge convention would be
+`{-0.5..63.5}`. The structure analysis in `.superpowers/` lists both and could not separate
+them without the AGPL model; E14 does not separate them either. What it does is apply the
+constant in the stage this repository owns - the corner stage - and leave the frozen decoder
+alone. The reference's own pipeline pairs a resize with labels `(x-X)/W`, so its model
+absorbed the complementary half pixel and its output landed on the decoder's phase by
+accident; cr64's targets are normalized tile labels, so its map has to carry the correction
+explicitly. Only the translation is applied, not the ~64/63 scale term that a resize inverse
+would also introduce - the scale sweep of E10 already measured scale as neutral.
+
+Code: `cr64/infer.py` grew `PIXEL_CENTER_SHIFT` and `map_quad(rect, q)`, used by
+`CornerRunner.run`; `cpp/cr64_probe.cpp` applies the same `-0.5f` when it writes a quad;
+`tools/gt_oracle_tsv.py` shifts the GT quads by the same constant (`--shift 0` reproduces the
+pre-E14 oracle TSV), because GT is on the +0.5 side of the decoder's convention and the oracle
+is a decoder diagnostic. `tests/test_infer_mapping.py` pins the helper (rect borders and an
+interior corner at the -0.5 px grid, exact equality to the old map minus 0.5) and
+`tests/test_gt_oracle.py` pins the oracle shift and its `--shift 0` control. Training, the
+targets, the decoder, the weights and the logp-0.5 rule are untouched; the rebuilt probe is
+warning-free.
+
+```
+PY=../opt_Aruco/.venv/Scripts/python.exe
+for S in fa gplus_ho liu4k; do
+  $PY -m cr64.evaluate --set $S --onnx weights/cr64_64.onnx --out runs/e14/$S
+  $PY -m cr64.evaluate --set $S --onnx weights/cr64_64.onnx --backend cpp --out runs/e14_cpp/$S
+  $PY tools/gt_oracle_tsv.py --set $S --out runs/e14_oracle/$S.tsv
+  $PY -m cr64.evaluate --set $S --corners-tsv runs/e14_oracle/$S.tsv --out runs/e14_oracle/$S
+  # the same corners under the historical rule
+  $PY -m cr64.evaluate --set $S --corners-tsv runs/e14/$S/corners.tsv \
+      --decoder-score-mode hamming --out runs/e14_hamming/after_$S
+done
+# pre-fix arms: the same commands on the pre-E14 mapping (runs/e14_before*, runs/e14_oracle_before)
+```
+
+`logp` 0.5, Python/ORT arm. `rows` = decoded markers, `n_gt` = GT on images with >= 1 decoded
+row (the `eval_cpp` convention; `n_gt_all` is 502 / 200 / 950):
+
+| set | arm | rows | n_gt | hit | extra/img |
+|---|---|---:|---:|---:|---:|
+| fa | pre-fix | 450 | 500 | .862 | 0.19 |
+| fa | **E14** | 488 | 501 | **.944** | **0.15** |
+| gplus_ho | pre-fix | 300 | 200 | 1.000 | 1.00 |
+| gplus_ho | **E14** | 300 | 200 | **1.000** | **1.00** |
+| liu4k | pre-fix | 914 | 950 | .905 | 0.54 |
+| liu4k | **E14** | 931 | 950 | **.920** | **0.57** |
+
+FA gains 42 hits and loses 4 extras on 38 more rows; one more FA image now decodes a marker
+(`n_gt` 500 -> 501). Liu4K gains 14 hits and 3 extras on 17 more rows. The C++ probe produces
+exactly the same rows, hits and extras on all three sets (`runs/e14_cpp`), and its corner
+coordinates match the Python ones to 5e-3 px; the pre/post corner TSVs differ by exactly
+(+0.5, +0.5) px per coordinate with identical row counts, so nothing else moved.
+
+The same corners under the historical `hamming` rule show the effect is not logp calibration:
+
+| set | hamming pre-fix | hamming E14 | logp pre-fix | logp E14 |
+|---|---|---|---:|---:|
+| fa | .797 / 0.99 | **.914 / 0.55** | .862 / 0.19 | **.944 / 0.15** |
+| gplus_ho | 1.000 / 1.00 | 1.000 / 1.00 | 1.000 / 1.00 | 1.000 / 1.00 |
+| liu4k | .869 / 3.28 | **.895 / 3.23** | .905 / 0.54 | **.920 / 0.57** |
+
+GT-quad oracle, the decoder's own ceiling at each convention (diagnostic, `corner_ms` 0):
+
+| set | oracle, pre-E14 GT | oracle, GT shifted -0.5 |
+|---|---|---:|
+| fa | .908 / 0.08 | **.950 / 0.08** |
+| gplus_ho | 1.000 / 0.00 | 1.000 / 0.00 |
+| liu4k | .953 / 0.14 | **.960 / 0.10** |
+
+Two things follow. The decoder's ceiling moves with the same -0.5 px, so the gain is the
+convention, not cr64's accuracy: a hit@10 px score cannot see a 0.5 px translation, and the
+only quantity that changed is the decoded id. And the GT annotations sit on the +0.5 side of
+the decoder's phase - which is exactly why the reference (whose output is already shifted)
+used to beat GT-exact quads .930 vs .908. Median mean-corner distance to the GT annotations
+rises with the shift, as it must:
+
+| set | median corner distance to GT, pre-fix | E14 |
+|---|---:|---:|
+| fa | 0.34 px | 0.69 px |
+| gplus_ho | 0.73 px | 1.12 px |
+| liu4k | 2.26 px | 2.56 px |
+
+The reference's quads are unchanged (0.89 px median to GT on FA) and its scores stay
+.930 / 1.000 / .885. After E14 cr64's quads sit a median 0.57 px from the reference's on FA
+(0.97 px before) and 3.02 px on Liu4K (3.28 px before), so the two stages now differ by
+per-marker disagreement instead of a global half pixel.
+
+Timing is unchanged by construction (one constant added per coordinate at output), and the
+measurement cannot resolve a change smaller than the host's load noise:
+
+| set | Python corner_ms pre -> E14 | C++ corner_ms pre -> E14 |
+|---|---:|---:|
+| fa | 25.4 -> 27.3 | 7.6 -> 7.2 |
+| gplus_ho | 16.7 -> 16.0 | 2.8 -> 4.7 |
+| liu4k | 65.1 -> 65.5 | 17.4 -> 17.8 |
+
+Repeated C++ runs in the same session span 4.6-7.9 ms (FA) and 2.9-5.1 ms (G+HO), a spread
+wider than the before/after difference, so the shift adds no measurable work. The host
+was loaded (other applications at 70-80% CPU); the idle-host figures remain the E1 ones,
+21.4 / 12.8 / 50.3 (Python) and 3.69 / 2.82 / 9.66 (C++).
+
+Decision gate (brief): adopt if FA hit is >= .90 or improves >= .02 over the pre-fix logp arm,
+no set loses > .005 hit, extras should not rise. **Adopted.** FA .944 (>= .90 and +.082), no
+set loses hit (G+HO equal, Liu4K +.015), extras fall on FA (.19 -> .15), are unchanged on
+G+HO and rise slightly on Liu4K (.54 -> .57, 3 rows for 14 extra hits) - reported rather than
+smoothed. The accuracy acceptance (.904 / 1.000 / .835) is met on all three sets; the corner
+latency gate still fails on all three, so the pipeline stays speed-not-accepted.
+
+Concerns, stated rather than smoothed:
+
+- **The half pixel is a measured convention, and its owner is a choice.** The magnitude is not
+  fitted: it is a constant translation with no scale term, the GT oracle moves by the same
+  half pixel, and the two candidate mechanisms (resize inverse, decoder destination grid) are
+  not separated here. Putting the constant in the corner stage rather than inside the frozen
+  `md64` decoder was decided here; the decoder variant would move every arm, including the
+  reference, and was not tried.
+- **Training targets are unchanged.** Caches are normalized tile labels and were deliberately
+  not rebuilt (no retrain in this task). The model's crop coordinates are untouched; only the
+  crop-to-image conversion moved. Whether a retrained model would prefer to emit the shifted
+  coordinates itself is unmeasured and out of scope.
+- **GT is not on the decoder's phase.** The corner stage now reports quads 0.5 px away from the
+  GT annotations (median 0.69 px on FA). If a consumer needs GT-facing coordinates, the shift
+  has to be undone at the boundary; the hit metric is blind to it, and nothing else in this
+  repository consumes corner coordinates.
+- **In-sample like the rest.** .944 is measured with the logp level of E9b, itself calibrated
+  on these three sets; there is still no held-out evaluation.
 
 ## Not run: spec rounds E3-E6 and the gate calibration (2026-12-08)
 

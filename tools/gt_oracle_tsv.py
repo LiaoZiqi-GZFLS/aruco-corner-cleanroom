@@ -14,6 +14,13 @@ image). ``corner_ms`` is 0 because no corner model runs, so the oracle's
 record are skipped, because the det protocol scores GT only on images the
 detector processed.
 
+The quads are shifted by ``PIXEL_CENTER_SHIFT`` (``-0.5`` px). The GT annotations
+are recorded in the crop-to-image convention the corner stage used before E14
+(+0.5 px relative to pixel centers); the decoder and the corner stage now share
+the pixel-center convention (``cr64.infer.map_quad``, ``cpp/cr64_probe.cpp``), so
+the diagnostic oracle has to be expressed in that same convention to stay a
+like-for-like ceiling. Pass ``--shift 0`` to reproduce the pre-E14 oracle TSV.
+
 Usage::
 
     python tools/gt_oracle_tsv.py --set fa --out runs/oracle/fa.tsv
@@ -29,16 +36,23 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from cr64.evaluate import dataset_root  # noqa: E402
+from cr64.infer import PIXEL_CENTER_SHIFT  # noqa: E402
 
 SETS = ("fa", "gplus_ho", "liu4k")
+# GT quads and the decoder now differ by half a pixel: GT is recorded on the
+# pre-E14 crop mapping, the decoder consumes pixel-center coordinates (the
+# constant cr64.infer.map_quad applies). The oracle is a decoder diagnostic, so
+# it uses the decoder's convention.
 
 
-def rows(set_name, assets=ROOT / "assets", root=None):
+def rows(set_name, assets=ROOT / "assets", root=None, shift=PIXEL_CENTER_SHIFT):
     """``(rows, n_skipped)`` for one set; rows are ``(image, det_ms, corners)``.
 
     ``root`` is the local dataset root the image keys resolve under; it defaults
     to ``cr64.evaluate.dataset_root`` (``configs/datasets.yaml`` / env override).
     ``assets`` is injectable so the parser can be tested without the frozen data.
+    ``shift`` is added to every corner coordinate (default the pixel-center
+    ``-0.5`` px; ``0`` reproduces the pre-E14 TSV).
     """
     assets = Path(assets)
     root = Path(root) if root is not None else dataset_root(set_name)
@@ -57,7 +71,8 @@ def rows(set_name, assets=ROOT / "assets", root=None):
             corners = marker["corners"]
             if len(corners) != 4:
                 continue
-            out.append((path, det_ms[key], corners))
+            out.append((path, det_ms[key],
+                        [[x + shift, y + shift] for x, y in corners]))
     return out, skipped
 
 
@@ -78,8 +93,11 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--set", required=True, choices=list(SETS))
     ap.add_argument("--out", required=True)
+    ap.add_argument("--shift", type=float, default=PIXEL_CENTER_SHIFT,
+                    help="corner shift in px (default -0.5, pixel centers; "
+                         "0 reproduces the pre-E14 TSV)")
     args = ap.parse_args()
-    rows_, skipped = rows(args.set)
+    rows_, skipped = rows(args.set, shift=args.shift)
     n = write_tsv(rows_, args.out)
     if skipped:
         print(f"{args.set}: skipped {skipped} GT images with no dets record",

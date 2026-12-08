@@ -7,7 +7,9 @@ pushed through a single batched forward, then the gated ``cr64.decode`` decode
 per crop. A crop whose four corners do not decode is dropped, so every returned
 quad is a decodable marker. Time is measured for the whole call (crop, resize,
 normalise, forward, decode) so latency is comparable with ``corner_ms`` from
-``cpp/cr64_probe.cpp``.
+``cpp/cr64_probe.cpp``. Corners are mapped back to image coordinates in the
+pixel-center convention (``cr64.infer.map_quad``, the same ``-0.5`` px as the
+C++ probe); training targets and the decoder are untouched.
 """
 
 import time
@@ -18,6 +20,30 @@ import numpy as np
 from cr64.constants import SIZE
 from cr64.data import crop_window, normalize_crop
 from cr64.decode import decode_heatmaps
+
+# Pixel-center half-pixel correction. The crop is a resize of the pixel block
+# ``x1..x2-1``, whose border grid starts at ``x1 - 0.5`` in image coordinates
+# (OpenCV addresses a pixel by its center at the integer index), while the
+# decoder samples a quad on a fixed 0..63 grid of pixel centers. Mapping with
+# ``x1 + u*W`` skipped the half pixel between those two grids, which put every
+# corner +0.5 px high/right of what the decoder expects; the shift is a
+# coordinate convention, not a corner-accuracy change (E14 measured -0.5 px on
+# the reference model's quads and +8 pt of FA hit from the shift alone).
+PIXEL_CENTER_SHIFT = -0.5
+
+
+def map_quad(rect, q):
+    """Crop-normalized ``(4,2)`` corners -> image pixel-center coordinates.
+
+    ``rect`` is ``(x, y, w, h)``: the integer crop origin and the pixel count,
+    the same tuple ``run`` gets from ``crop_window`` (or ``cv::Rect`` in
+    ``cpp/cr64_probe.cpp``, which uses the identical shift).
+    """
+    x, y, w, h = rect
+    q = np.asarray(q, np.float32).reshape(4, 2)
+    return np.stack([x + q[:, 0] * w + PIXEL_CENTER_SHIFT,
+                     y + q[:, 1] * h + PIXEL_CENTER_SHIFT],
+                    axis=1).astype(np.float32)
 
 
 class CornerRunner:
@@ -49,11 +75,10 @@ class CornerRunner:
         if crops:
             blob = np.stack(crops).astype(np.float32)
             hm, off = self.sess.run(None, {"input": blob})
-            for i, (x, y, ww, hh) in enumerate(rects):
+            for i, rect in enumerate(rects):
                 q = decode_heatmaps(hm[i], off[i], score_thr=score_thr,
                                     mass_range=mass_range)
                 if q is None:
                     continue
-                out.append(np.stack([x + q[:, 0] * ww, y + q[:, 1] * hh],
-                                    axis=1).astype(np.float32))
+                out.append(map_quad(rect, q))
         return out, (time.perf_counter() - t0) * 1000.0
